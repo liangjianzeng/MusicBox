@@ -169,7 +169,70 @@ async function probeDur(cfg, abs, budget) {
   return null;
 }
 
+// ffprobe 读图片宽高。拿不到一律返回 null，由调用方按"必须裁"处理——探测失败不许成为
+// 放行未裁图片的理由（那是另一种静默降级）。
+async function probeImageDims(cfg, abs, budget) {
+  try {
+    const av = await probe(cfg);
+    if (!av.ffprobe) return null;
+    const r = await runCmd(cfg.ffprobeBin || 'ffprobe',
+      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', abs],
+      { timeoutMs: budget ? budget.timeoutMs(30000) : 30000 });
+    if (r.code === 0) {
+      const m = String(r.stdout).trim().split(/[,\s]+/).map(Number);
+      if (m.length >= 2 && m[0] > 0 && m[1] > 0) return { w: m[0], h: m[1] };
+    }
+  } catch (e) { /* 忽略：返回 null 走"必须裁"分支 */ }
+  return null;
+}
+
+// 把要送引擎的图片整成与生成档同宽高比：一致就原样用（省一次重编码，也免二次压缩），
+// 不一致就居中**等比**裁切填满。**绝不拉伸**——拉伸会把人拍瘦拍扁，端上再也救不回来。
+async function prepareImageForEngineAbs(cfg, ctx, srcAbs, w, h, tag, budget) {
+  const W = evenDown(w), H = evenDown(h);
+  const dims = await probeImageDims(cfg, srcAbs, budget);
+  if (dims && aspectClose(dims.w / dims.h, W / H)) {
+    if (ctx && ctx.log) { try { ctx.log((tag || '送引擎') + ' 宽高比一致（' + dims.w + '×' + dims.h + ' 对 ' + W + '×' + H + '），不重编码'); } catch (e) { /* ignore */ } }
+    return { abs: srcAbs, cropped: false, src: dims, dst: { w: W, h: H } };
+  }
+  if (!fs.existsSync(srcAbs)) throw laneErr('BAD_PARAMS', (tag || '送引擎') + ' 源图不存在');
+  const outDir = (ctx && ctx.workDir) || path.dirname(srcAbs);
+  fs.mkdirSync(outDir, { recursive: true });
+  const ext = path.extname(srcAbs) || '.png';
+  const out = path.join(outDir, 'crop_' + stableHash(String(srcAbs) + '|' + W + 'x' + H).slice(0, 16) + ext);
+  if (fs.existsSync(out) && fs.statSync(out).size > 0) return { abs: out, cropped: true, src: dims, dst: { w: W, h: H }, reused: true };
+  const r = await runCmd(cfg.ffmpegBin || 'ffmpeg',
+    ['-y', '-v', 'error', '-i', srcAbs, '-vf', coverCropVf(W, H), '-frames:v', '1', out],
+    { timeoutMs: budget ? budget.timeoutMs(120000) : 120000 });
+  if (r.missing) throw laneErr('FFMPEG_MISSING', '本机尚未安装视频处理组件，无法裁切送引擎的图片');
+  if (r.timedOut) throw laneErr('FFMPEG_TIMEOUT', (tag || '送引擎') + ' 裁切超时');
+  if (r.code !== 0 || !fs.existsSync(out) || fs.statSync(out).size <= 0) {
+    fs.rmSync(out, { force: true });
+    throw laneErr('FFMPEG_FAILED', (tag || '送引擎') + ' 裁切失败：' + String(r.stderr || '').slice(0, 200));
+  }
+  if (ctx && ctx.log) { try { ctx.log((tag || '送引擎') + ' 等比裁切 ' + (dims ? dims.w + '×' + dims.h : '尺寸未知') + ' → ' + W + '×' + H); } catch (e) { /* ignore */ } }
+  return { abs: out, cropped: true, src: dims, dst: { w: W, h: H } };
+}
+
 // ---------- filter 构建器（纯函数，自检不依赖 ffmpeg） ----------
+// 送引擎/上传前的等比裁切填满（2026-11-28）。起因是实测：真人通道把用户原片**原样**
+// uploadAsset 进 ComfyUI 当身份母版，而 h3-image-photo 的条件里写死 width/height
+// （864×1536＝0.5625），夹具原片实测 1280×2783＝0.46——两边宽高比不等，模型只能把
+// 人拉瘦/压扁来同时满足"像素"和"条件"。cast_video 的 FIRST_FRAME 同理（736×1312）。
+// 规则只有一条：**宁可裁掉边，也不许拉伸**。居中裁切的取舍依据是人物照的主体在中央。
+const ASPECT_TOL = 0.01; // 宽高比偏差 1% 以内视为一致，不做无谓重编码
+function evenDown(n) { const x = Math.floor(Number(n) || 0); return x > 2 ? (x % 2 ? x - 1 : x) : 2; }
+function aspectClose(a, b, tol) {
+  const x = Number(a), y = Number(b);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x <= 0 || y <= 0) return false;
+  return Math.abs(x - y) / Math.max(x, y) <= (tol === undefined ? ASPECT_TOL : tol);
+}
+function coverCropVf(w, h) {
+  const W = evenDown(w), H = evenDown(h);
+  return 'scale=' + W + ':' + H + ':force_original_aspect_ratio=increase:flags=lanczos,'
+    + 'crop=' + W + ':' + H + ',setsar=1';
+}
+
 function gradeVf() { return "eq=contrast=1.02:brightness=0.005:saturation=1.04,curves=all='0/0 0.25/0.24 0.75/0.76 1/1'"; }
 function normVf(w, h, fps, graded) {
   return 'scale=' + w + ':' + h + ':force_original_aspect_ratio=decrease,pad=' + w + ':' + h
@@ -714,7 +777,9 @@ async function realCastImage(job, ctx) {
   // 修前 !portraitAbs 直接抛 COMFY_REFERENCE_REQUIRED ⇒ 「AI 生成角色」在真机路径根本跑不通
   // （且 h3-image-cast 有 3 个 LoadImage，无参考图也喂不进去）。真人通道与 AI 通道在此分流。
   const photoMode = !!portraitAbs;
-  const refImage = photoMode ? await comfy.uploadAsset(ctx.cfg, fs.readFileSync(portraitAbs), path.basename(portraitAbs)) : null;
+  // 原片必须先等比裁到与生成档同宽高比再上传：不裁＝让模型把人拉瘦来凑 864×1536（实测原片 0.46 对 0.5625）。
+  const refSrc = photoMode ? await prepareImageForEngineAbs(ctx.cfg, ctx, portraitAbs, size.w, size.h, '定妆原片') : null;
+  const refImage = photoMode ? await comfy.uploadAsset(ctx.cfg, fs.readFileSync(refSrc.abs), path.basename(refSrc.abs)) : null;
   const desc = String(p.desc || (p.gender === 'm' ? 'young man, studio portrait' : 'young woman, studio portrait')).slice(0, 900);
   const files = [], faceScores = [], gateReasons = [], levels = [];
   for (let i = 1; i <= CAST_IMG.n; i++) {
@@ -771,7 +836,9 @@ async function castI2VCore(firstSrcAbs, refSrc, job, ctx, motionPrompt) {
   const p = job.payload || {};
   if (!(await haveFfmpeg(ctx.cfg))) throw laneErr('FFMPEG_MISSING', '本机尚未安装视频处理组件，定妆抽帧不可用');
   const size = engineSize(p, ctx.cfg, CAST_VID);
-  const first = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(firstSrcAbs), path.basename(firstSrcAbs));
+  // 首帧同样先等比裁到视频档（736×1312）：首帧与生成档不一致时，视频会把人拍扁。
+  const firstSrc = await prepareImageForEngineAbs(ctx.cfg, ctx, firstSrcAbs, size.w, size.h, '定妆首帧');
+  const first = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(firstSrc.abs), path.basename(firstSrc.abs));
   await ctx.progress(15, '定妆视频生成中（引擎）');
   const unetName = await pickVideoUnet(ctx.cfg, { log: ctx.log });
   const r = await comfySubmit(ctx.cfg, ctx, 'h3-fl2va', {
@@ -850,7 +917,8 @@ async function realStoryboard(job, ctx) {
     let abs;
     if (vrAbs) {
       // 角色镜：edit 只换背景壳（姿态帧垫图）
-      const refImage = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(vrAbs), path.basename(vrAbs));
+      const vrSrc = await prepareImageForEngineAbs(ctx.cfg, ctx, vrAbs, size.w, size.h, '角色镜垫图');
+      const refImage = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(vrSrc.abs), path.basename(vrSrc.abs));
       const r = await comfySubmit(ctx.cfg, ctx, 'h3-image-edit', {
         PROMPT: ('人物完全不变，只替换背景与环境：' + desc + '。背景：' + (bg || desc) + '。景别运镜：' + cam).slice(0, 900),
         WIDTH: size.w, HEIGHT: size.h, SEED: seedFor({ seed: sh.seed != null ? sh.seed : p.seed }, ctx.cfg, i * 977),
@@ -900,7 +968,8 @@ async function realShot(job, ctx) {
   const size = engineSize(p, ctx.cfg, SHOT_VID);
   const ffAbs = await resolveSrc(shot.first_frame, ctx);
   if (!ffAbs) throw laneErr('SRC_MISSING', '镜头首帧不存在');
-  const first = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(ffAbs), path.basename(ffAbs));
+  const ffSrc = await prepareImageForEngineAbs(ctx.cfg, ctx, ffAbs, size.w, size.h, '镜头首帧');
+  const first = await comfy.uploadAsset(ctx.cfg, fs.readFileSync(ffSrc.abs), path.basename(ffSrc.abs));
   const sec = Math.max(2, Math.min(10, Number(shot.sec) || SHOT_VID.sec));
   await ctx.progress(10, '开拍（引擎，' + sec + 's）');
   const sings = String(shot.singing || '').trim();
@@ -1350,6 +1419,8 @@ module.exports = {
   runMvJob, BRANCH,
   // 视频主模型挑选：导出给判词复用（真引擎在跑哪档权重，端上/日志必须能说清）
   pickVideoUnet, DEFAULT_VIDEO_UNET, UNET_PREFS,
+  // 送引擎前的等比裁切：导出给判词复用（防拉伸是硬约束，不是风格偏好）
+  coverCropVf, aspectClose, evenDown, probeImageDims, prepareImageForEngineAbs,
   // 导出字节桩供测试/自检复用
   synthPngBuf, synthMp4Buf, mockPng, mockMp4, extractFrames,
   normVf, gradeVf, dtText, dtPath, buildBadgeDrawtext, buildSubtitleDrawtext, buildTitleDrawtext, buildBrandDrawtext, buildTitleCardArgs,
