@@ -61,10 +61,79 @@ async function chatCompletionWithRetry(messages, timeoutMs) {
 //   的推理过程当成回复吐给用户。事实照实返回，取舍策略留给调用方。
 // 返回 null = 该端点不认 tools（老版本 vLLM 会 4xx 拒绝带 tools 的请求）。这是能力缺失不是故障，
 // 如实报 null 让上层回落文本协议，不能把整条助手链路打成 500。
+
+// 上游节点解析与 URL 拼装（非流式与流式**共用一份**：两条路各写一遍必然漂移，
+// 而漂移的代价是"流式那半边偷偷改了思考开关/超时"这类查半天的事故）。
+function llmTarget() {
+  const node = M.resolveNode('llm') || { endpoint: config.llmVlmUrl, engine: config.llmVlmModel };
+  return {
+    url: String(node.endpoint).replace(/\/$/, '') + '/chat/completions',
+    engine: node.engine || config.llmVlmModel,
+  };
+}
+
+// 思考开关（2026-11-28 **反转默认**，DB 铁证 + 真机实测）：
+//   `agent_usage` 里连排 `completion_tokens 1024 / reasoning_tokens 1024` —— 思考把整份 max_tokens
+//   预算吃光，**正文是空的**（今天实测：300 token 时 reasoning 468 字、content 0 字），端侧只能顶出
+//   「这次我没能给出可用的答复」；而开思考单发 47–48 秒，就是老板说的「跟卡死了一样」。
+//   原来这里写的是「只在客户端显式 thinking:false 时下发」，理由是不改变老客户端行为 ——
+//   判断错了：**默认行为本身就是坏的**（vLLM 默认开思考），老包（老板手上那个就是不传 thinking 的包）
+//   活该被服务端兜住。所以语义定为：**缺省 = 关思考**，只有显式 `thinking:true` 才开。
+//   vLLM 上只有 chat_template_kwargs.enable_thinking 真能关掉思考（reasoning 归零）；
+//   `thinking_enabled:false`、`thinking_budget:0` 两种写法都压不住 —— 实测照出 reasoning，别再试。
+function thinkingOn(opts) { return !!(opts && opts.thinking === true); }
+
+// 上游请求体（非流式/流式同一份）。
+function upstreamBody(model, messages, opts, tools, stream) {
+  const body = {
+    model, messages, temperature: 0.2,
+    // max_tokens 要给推理留量：thinking 模型的 reasoning 与 content 共享这个预算，
+    // 给小了会在推理中途被截，表现为"永远不出 tool_calls"而非报错，极难归因。
+    max_tokens: opts.maxTokens || 1500,
+    stream: !!stream,
+    ...(thinkingOn(opts) ? {} : { chat_template_kwargs: { enable_thinking: false } }),
+    // **没有工具就不要带 tools/tool_choice**。vLLM 对 `tools: []` + `tool_choice:"auto"`
+    // 直接 400（实测报文：`tools` must not be an empty array），而我方把这种 400 翻译成
+    // 「当前模型不支持工具调用」并回 503 —— 于是"这一轮本来就不需要工具"的纯聊天回合被整轮误杀
+    // （真机 K90 2026-11-28 实测：同一模型带 tools 时 tool_calls 正常返回，模型没问题，
+    //  是我们的请求形状有问题）。
+    ...(Array.isArray(tools) && tools.length
+      ? { tools, tool_choice: 'auto', parallel_tool_calls: false }
+      : {}),
+  };
+  // 流式下唯一能拿到 token 读数的办法：让上游在收尾补一枚只带 usage 的块。
+  // 没有它，流式这一路就**记不上账**（agent_usage 会是 0/0，成本闸门读到的是假安静）。
+  if (stream) body.stream_options = { include_usage: true };
+  return body;
+}
+
+// 上游 4xx/5xx 的**如实**转述：以前一律压成「后台理解服务不可用(400)」，端侧再演一轮空正文，
+// 用户看到的是客套话而不是故障。这里把上游给的原因带回去（过一遍黑话清洗 + 限长，别把 JSON 甩脸上）。
+function upstreamErrorMessage(status, rawBody) {
+  let detail = '';
+  try {
+    const j = JSON.parse(String(rawBody || ''));
+    detail = (j && j.error && j.error.message) || (j && j.message) || '';
+  } catch (e) {
+    detail = String(rawBody || '');
+  }
+  detail = String(detail).replace(/\s+/g, ' ').trim().slice(0, 120);
+  return U.sanitizeEngineNames('理解服务这轮没答上来（HTTP ' + status + (detail ? '：' + detail : '') + '）');
+}
+
+function toToolCalls(calls) {
+  const list = Array.isArray(calls) ? calls : [];
+  // arguments 是**未校验的模型输出**，保持原始字符串交给调用方 parse + 收敛，这里不做任何信任
+  return list.map((c) => ({
+    id: (c && c.id) || null,
+    name: String((c && c.function && c.function.name) || ''),
+    arguments: String((c && c.function && c.function.arguments) || ''),
+  })).filter((c) => c.name);
+}
+
 async function chatToolCall(messages, tools, opts) {
   opts = opts || {};
-  const node = M.resolveNode('llm') || { endpoint: config.llmVlmUrl, engine: config.llmVlmModel };
-  const url = String(node.endpoint).replace(/\/$/, '') + '/chat/completions';
+  const { url, engine } = llmTarget();
   const tmo = opts.timeoutMs || config.llmTimeoutMs;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), tmo);
@@ -72,45 +141,125 @@ async function chatToolCall(messages, tools, opts) {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: node.engine || config.llmVlmModel, messages, temperature: 0.2,
-        // max_tokens 要给推理留量：thinking 模型的 reasoning 与 content 共享这个预算，
-        // 给小了会在推理中途被截，表现为"永远不出 tool_calls"而非报错，极难归因。
-        max_tokens: opts.maxTokens || 1500, stream: false,
-        // **没有工具就不要带 tools/tool_choice**。vLLM 对 `tools: []` + `tool_choice:"auto"`
-        // 直接 400，而我方把这种 400 翻译成「当前模型不支持工具调用」并回 503 —— 于是
-        // "这一轮本来就不需要工具"的纯聊天回合被整轮误杀（真机 K90 2026-11-28 实测：
-        // 同一模型带 tools 时 tool_calls 正常返回，模型没问题，是我们的请求形状有问题）。
-        // 思考开关（2026-11-28 实测）：vLLM 上只有 chat_template_kwargs.enable_thinking 真能关掉思考
-        // （reasoning 归零）；thinking_enabled、thinking_budget=0 两种写法都压不住，实测照出 reasoning。
-        // 【只在客户端显式表态时下发】：老客户端不传 thinking 就维持今天的默认行为，不擅自改变。
-        ...(opts.thinking === false ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-        ...(Array.isArray(tools) && tools.length
-          ? { tools, tool_choice: 'auto', parallel_tool_calls: false }
-          : {}),
-      }),
+      body: JSON.stringify(upstreamBody(engine, messages, opts, tools, false)),
       signal: ctrl.signal,
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       if ((res.status === 400 || res.status === 422) && /\btools?\b|tool_choice|function/i.test(body)) return null;
-      throw new U.ApiError('INTERNAL', '后台理解服务不可用(' + res.status + ')');
+      throw new U.ApiError('BAD_GATEWAY', upstreamErrorMessage(res.status, body), 502);
     }
     const data = await res.json();
     const ch = (data && data.choices && data.choices[0]) || null;
     const msg = (ch && ch.message) || {};
-    const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     return {
       content: msg.content == null ? null : String(msg.content),
-      reasoning: msg.reasoning == null ? null : String(msg.reasoning),
-      // arguments 是**未校验的模型输出**，保持原始字符串交给调用方 parse + 收敛，这里不做任何信任
-      toolCalls: calls.map((c) => ({
-        id: (c && c.id) || null,
-        name: String((c && c.function && c.function.name) || ''),
-        arguments: String((c && c.function && c.function.arguments) || ''),
-      })).filter((c) => c.name),
+      reasoning: msg.reasoning == null ? null : String(msg.reasoning ?? msg.reasoning_content),
+      toolCalls: toToolCalls(msg.tool_calls),
       finishReason: (ch && ch.finish_reason) || null,
       usage: (data && data.usage) || null,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ——————————————————————————————————————————————————————————————————————————
+// 真流式（2026-11-28）：把上游的 SSE 增量**边收边转发**给调用方，不等整段生成完。
+//
+// 与 chatToolCall 的差别只有一处形状：上游请求带 `stream:true` + `stream_options.include_usage`，
+// 其余（思考开关、tools 省略、超时分级、400 判"不支持工具"）共用同一份 upstreamBody，
+// 免得两条路各自漂移。**返回体与 chatToolCall 逐字同形**，调用方可以在两条路之间自由切换。
+//
+// tool_calls 在流式下怎么保证不丢：vLLM 把一次调用切成若干 `delta.tool_calls` 分片，
+// 首片带 id+function.name，后续片只带 function.arguments 的续写。这里按 `index` 归并
+// （`_accumToolCall`），**收完整个流**才交出去 —— 正文是增量、工具调用是整份，
+// 二者互不牵连：正文没流完不影响工具，工具没拼完也不会被当成"这一轮没有工具"。
+// ——————————————————————————————————————————————————————————————————————————
+async function chatToolCallStream(messages, tools, opts, onDelta) {
+  opts = opts || {};
+  const { url, engine } = llmTarget();
+  const tmo = opts.timeoutMs || config.llmTimeoutMs;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), tmo);
+  // 客户端断开 → 别继续替上游烧 token
+  if (opts.signal) {
+    if (opts.signal.aborted) ctrl.abort();
+    else opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify(upstreamBody(engine, messages, opts, tools, true)),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      if ((res.status === 400 || res.status === 422) && /\btools?\b|tool_choice|function/i.test(body)) return null;
+      throw new U.ApiError('BAD_GATEWAY', upstreamErrorMessage(res.status, body), 502);
+    }
+    if (!res.body) throw new U.ApiError('BAD_GATEWAY', '理解服务没把这轮的话送回来（连接没有数据）', 502);
+
+    const acc = { content: '', reasoning: '', finishReason: null, usage: null, chunks: 0, sawDone: false };
+    const calls = new Map(); // index → {id,name,arguments}，按 index 归并分片
+    let buf = '';
+    const decoder = new TextDecoder();
+    const handle = (line) => {
+      const s = line.trim();
+      if (!s.startsWith('data:')) return;      // SSE 注释/心跳/`event:` 行一律忽略
+      const payload = s.slice(5).trim();
+      if (!payload) return;
+      if (payload === '[DONE]') { acc.sawDone = true; return; }
+      let j;
+      try { j = JSON.parse(payload); } catch (e) { return; } // 单行坏帧不该掀翻整轮
+      acc.chunks++;
+      if (j.usage) acc.usage = j.usage;                       // 收尾那枚只带 usage 的块
+      const ch = Array.isArray(j.choices) && j.choices[0];
+      if (!ch) return;
+      if (ch.finish_reason) acc.finishReason = ch.finish_reason;
+      const d = ch.delta || {};
+      if (typeof d.content === 'string' && d.content) {
+        acc.content += d.content;
+        if (typeof onDelta === 'function') onDelta(d.content); // 边收边转发，不等整段
+      }
+      // 思考留痕：只累计**不上屏**（方案附录 A 的陷阱 —— reasoning 永远不是回复）
+      const r = d.reasoning != null ? d.reasoning : d.reasoning_content;
+      if (typeof r === 'string' && r) acc.reasoning += r;
+      if (Array.isArray(d.tool_calls)) {
+        for (const c of d.tool_calls) {
+          if (!c || typeof c !== 'object') continue;
+          const idx = Number.isFinite(Number(c.index)) ? Number(c.index) : calls.size;
+          const cur = calls.get(idx) || { id: null, name: '', arguments: '' };
+          if (c.id) cur.id = String(c.id);
+          const fn = c.function || {};
+          if (typeof fn.name === 'string' && fn.name) cur.name += fn.name;
+          if (typeof fn.arguments === 'string') cur.arguments += fn.arguments;
+          calls.set(idx, cur);
+        }
+      }
+    };
+    for await (const chunk of res.body) {
+      buf += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) { handle(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+    }
+    buf += decoder.decode();
+    if (buf) handle(buf);
+
+    const toolCalls = Array.from(calls.values()).filter((c) => c.name).map((c) => ({
+      id: c.id, name: c.name, arguments: c.arguments,
+    }));
+    // 上游一个 `data:` 帧都没给 → 这不是"模型没话说"，是这轮根本没跑起来，如实报错。
+    if (!acc.chunks && !acc.sawDone) {
+      throw new U.ApiError('BAD_GATEWAY', '理解服务这轮一个字都没吐出来，再让我说一次就行。', 502);
+    }
+    return {
+      content: acc.content ? acc.content : null,
+      reasoning: acc.reasoning ? acc.reasoning : null,
+      toolCalls,
+      finishReason: acc.finishReason,
+      usage: acc.usage,
     };
   } finally {
     clearTimeout(timer);
@@ -283,4 +432,7 @@ function genParamsFromCard(card) {
   };
 }
 
-module.exports = { SYSTEM_PROMPT, chatCompletion, chatCompletionWithRetry, chatToolCall, extractJson, normalizeCard, enforce, fallbackCompile, compileIntent, genParamsFromCard };
+module.exports = {
+  SYSTEM_PROMPT, chatCompletion, chatCompletionWithRetry, chatToolCall, chatToolCallStream,
+  extractJson, normalizeCard, enforce, fallbackCompile, compileIntent, genParamsFromCard,
+};

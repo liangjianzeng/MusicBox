@@ -1,0 +1,233 @@
+/// 智能体「干不了活」这一侧的全部文案与判定（2026-11-28 离线降级整改）。
+///
+/// 现场（真机截图，2026-11-28）：顶部红横幅「连不上服务器 http://…:7900，当前可使用本地…」，
+/// 底下却并排挂着两张绿卡「我翻出常用的做法 · 办好了」，再底下一句自我介绍
+/// 「你好！我是 MusicBox 的创作助手…」，最后是一句「这次我没能给出可用的答复。
+/// 你把要求再说具体一点，我重新来一次。」—— 离线了还装作在干活，而且把我们的故障说成
+/// 用户没说清楚。判词：「一没有执行中的反馈跟卡死了一样，二顶部那堆不知所谓，三感觉干不了活。」
+///
+/// 为什么单独一个文件、而且放在 `engine/`（纯 Dart）：
+///  · 这些句子要能被单测钉住（不起 Flutter、不联网），文案散在 widget 里就永远钉不住；
+///  · 端侧与 `ui/` 那三个正在改流式的文件（agent_view_model / agent_step_tile / agent_composer）
+///    只**引用**这里的常量与判据，不各自再写一份 —— 一句话两个版本是这轮整改要收掉的第二种病。
+///
+/// 三条硬规矩（每条都有对应用例，见 src/app/test/agent_offline_honesty_test.dart）：
+///  1. **没真办成的事不许出现成功态**：只有服务端真的回过东西的步骤才配说"办好了"；
+///     本机自带的做法、断网时的一切动作，一律换成"没办成 / 离线 / 本机自带"。
+///  2. **一个字都没拿到时才许说"没拿到结果"**：真空收口（trim 后零字）才出 [kAgentNoResultReply]，
+///     而且锅在我们这边、必须剩一颗钮。**服务器已经回过的正文一律上屏** —— 端侧不许拿
+///     "像不像客套话 / 像不像自我介绍"当判据去砍服务器的话（[agentLooksLikeSelfIntro] 因此
+///     已无生产调用点，只被测试钉着，见它自己的注释）。
+///  3. **一个字都不提钱**（v5.9.8 红线，scripts/verify_agent_ui.mjs 扫得到本文件）。
+library;
+
+/// 一张步骤卡此刻的**真相**。配色与状态字由 `ui/agent_step_tile.dart` 按这个枚举取，
+/// 不再由 `ok` 一个布尔直接映射成绿色 —— 真机上"办好了"就是那样点亮的。
+enum AgentStepTruth {
+  /// 还没开始（不该出现在屏幕上：没开始的事别占一张卡）。
+  none,
+
+  /// 正在办（有真实进行中的凭据：调用已发出且没结束）。
+  working,
+
+  /// 服务端回过东西、且这一轮服务器是连着的 —— **只有这一档**可以说"办好了"。
+  serverDone,
+
+  /// 本机自带的东西办成了（例如 APK 内置的做法正文，压根没打网络）。
+  /// 它确实"成功返回"了，但它不证明任何活干成了，所以绝不进绿色成功态。
+  localOnly,
+
+  /// 试了，没办成。
+  failed,
+
+  /// 连不上服务器：这一步压根没机会发生。
+  offline,
+}
+
+/// 状态字（界面上右侧那几个字）。刻意各不相同，别同义重复：
+/// 「办好了 / 有结果了 / 办完了」三句话说的是同一件事，用户读完仍然不知道它干了什么。
+String agentStepTruthLabel(AgentStepTruth truth) {
+  switch (truth) {
+    case AgentStepTruth.none:
+      return '';
+    case AgentStepTruth.working:
+      return '正在办';
+    case AgentStepTruth.serverDone:
+      return '服务器已回话';
+    case AgentStepTruth.localOnly:
+      return '本机自带，没问过服务器';
+    case AgentStepTruth.failed:
+      return '没办成';
+    case AgentStepTruth.offline:
+      return '没连上，没办';
+  }
+}
+
+/// 这一步到底算不算"办成了"。
+///
+/// [serverBacked] = 这一步真的打过一次服务器（查询、出票、检索、取服务端下发的手册正文）。
+/// false 就是**本机自己算出来的**：APK 内置的做法、纯本地拼装 —— 它没有服务器背书，
+/// 在离线时尤其不能亮绿灯（真机上「我翻出常用的做法 · 办好了」正是内置做法命中本地正文，
+/// 一个字都没出网，却和"服务器帮我办了事"长得一模一样）。
+/// [online] = 端侧对服务器的连通判据（`sessionProvider.netOnline`，或服务端探针
+/// `GET /v1/agent/status` 回来的 `ok`）。
+AgentStepTruth agentStepTruth({
+  required String toolName,
+  required bool ok,
+  required bool serverBacked,
+  required bool online,
+}) {
+  if (toolName.trim().isEmpty) return AgentStepTruth.none;
+  if (!ok) return AgentStepTruth.failed;
+  // 本机自带的东西不看连通性：它确实返回了内容，但那内容从来没经过服务器 ——
+  // 于是它既不该被说成失败（撒谎），更不该被说成"办好了"（另一种撒谎）。
+  if (!serverBacked) return AgentStepTruth.localOnly;
+  // 服务器背书的步骤却在"连不上"的时候报成功 = 判据自相矛盾，按没办处置。
+  if (!online) return AgentStepTruth.offline;
+  return AgentStepTruth.serverDone;
+}
+
+/// 只有真办成的才许被渲染成成功态（`ui/agent_step_tile.dart` 的配色判据）。
+bool agentMayShowSuccess(AgentStepTruth truth) => truth == AgentStepTruth.serverDone;
+
+/// 只读本机的步骤（内置做法、纯本地换算）。服务端下发的手册正文要走网络，**不在**这一列。
+const Set<String> kAgentLocalOnlyTools = <String>{'load_skill'};
+
+/// 这一步有没有服务器背书。默认"有"——**缺省必须是"要自证"**的方向：
+/// 拿不准就按真办成算，是这次要修的错；这里反过来，拿不准就按没背书算。
+bool agentToolIsServerBacked(String toolName, {bool remoteReached = true}) {
+  if (!remoteReached) return false;
+  return !kAgentLocalOnlyTools.contains(toolName.trim());
+}
+
+/// 离线时说的那张卡。
+///
+/// 三条都得有：**明说连不上**（把在连的地址念出来，现场排障第一个问题永远是"它连的哪儿"）、
+/// **能干什么 / 不能干什么**各一列（"当前可使用本地功能"那种含糊话等于没说）、
+/// **一颗还能点的钮**（`重试`；顺带给「改地址」，别逼人去清数据）。
+class AgentOfflineCard {
+  const AgentOfflineCard({
+    required this.headline,
+    required this.body,
+    required this.canLines,
+    required this.cannotLines,
+    required this.retryLabel,
+    required this.addressLabel,
+  });
+
+  final String headline;
+  final String body;
+  final List<String> canLines;
+  final List<String> cannotLines;
+  final String retryLabel;
+  final String addressLabel;
+
+  bool get hasRetry => retryLabel.trim().isNotEmpty;
+}
+
+/// 离线卡文案。[serverUrl] 就是 `configProvider.baseUrl` 那个值，必须原样念出来。
+///
+/// 最后一句刻意承认"刚才那几步是上一轮留下的"：真机上旧步骤一直挂在新回合底下，
+/// 用户据此以为"它这一轮也办了事" —— 这是"演"里最伤的一条，得由我们自己说出来。
+/// 措辞（2026-11-29 对版）：新版面上是**一条步骤卡 + 一行「刚才 N 步 · 看」**，
+/// 不再是"几张卡"，所以这里按「步」说，并补一句"这一轮还没办成任何事"，
+/// 免得用户把旧账读成这一轮的动静。`staleCards == 0` 时一个字都不提"上一次"。
+AgentOfflineCard agentOfflineCard({required String serverUrl, int staleCards = 0}) {
+  final url = serverUrl.trim();
+  return AgentOfflineCard(
+    headline: '连不上服务器，智能体这会儿干不了活',
+    body: '我要连的是 ${url.isEmpty ? '（地址还没设）' : url}，此刻连不上。'
+        '没有服务器我做不出歌，硬回你一句客套话只是浪费你时间 —— 所以我不装。'
+        '${staleCards > 0 ? '刚才那 $staleCards 步是上一次连上时办的，这一轮还没办成任何事。' : ''}',
+    canLines: const <String>[
+      '已经做好的歌照样能听',
+      '本地曲库里的作品照样能翻',
+      '你打的字我先留在输入框里，连上一键再发',
+    ],
+    cannotLines: const <String>[
+      '做歌、出候选 —— 要服务器才办得成',
+      '改任务单、查进度 —— 同上',
+      '问创作套路只能给你本机自带的几份做法，那不算结果',
+    ],
+    retryLabel: '重试',
+    addressLabel: '改地址',
+  );
+}
+
+/// 一句话：连不上时别把用户的字吞掉（真机上按了发送，字没了，什么都没发生）。
+const String kAgentOfflineKeptDraft = '这句我没发出去，字给你留着 —— 连上再点一次「重试」。';
+
+/// 我们没拿到结果时说的话（替换端侧那句「这次我没能给出可用的答复。你把要求再说具体一点，
+/// 我重新来一次。」）。锅在我们这边，并且必须剩一颗钮。
+const String kAgentNoResultReply =
+    '这次没拿到结果 —— 是我们这边没问出东西来，不是你没说清楚。点「重试」，我再要一次。';
+
+/// 一颗钮的名字。界面上必须真的有这么一颗，点它 = 重发同一句，不是重开一页。
+const String kAgentRetryLabel = '重试';
+
+/// **连上了、响应也拿到了，可它一个字都没回**时念给用户的那句（2026-11-28 真机第二轮）。
+///
+/// 现场：App 指着一台**不认识 `stream` 的旧服务端** —— 它按老契约 HTTP 200 用 JSON 整段回，
+/// 而我们按 `text/event-stream` 去拆，一帧 `data:` 都解不出来 → 没 `done`、也没吐过字。
+/// 上一版这里抛的是 `NETWORK`（"连上了却没收到一个字，再发一次就行"）且**判可重试**，
+/// 于是 `completeStream` 按 `maxAttempts` 把整轮**原样重发**：同一份请求两遍、
+/// 服务端真生成两遍、`agent_usage` 真记两笔（两条 `prompt_tokens` 都是 2914、`turn_index` 都是 0），
+/// 端侧依旧一个字没进屏。服务器活着，重发只会让它再花一次算力、多记一笔账。
+///
+/// 所以这句必须同时做到三件事：
+///  1. **锅写在我们这边**：响应到手了却没听懂，是端侧的判据问题，不是用户没说清楚；
+///  2. **不许自动重发**：它是 `STREAM_SILENT`（端侧自伤码）的文案，见
+///     `AgentTransportException.retryable` 里那份 `_selfInflicted`；
+///  3. **留一颗用户能自己按的钮**：主动点可以（那一趟是用户要的），我们偷偷再发不行。
+const String kAgentStreamSilentReply = '连上了，可它一个字都没回 —— 是我们这边没听懂它的话，'
+    '不是你没说清楚。点「重试」，我再要一次：这一下得你来按，我不会自己偷偷发第二遍。';
+
+/// **端侧自伤码**的唯一名单（2026-11-29，lead 指定放这里）。
+///
+/// 共同形状：**服务器活着、响应也到手了，是我们没接住/没听懂**——
+///  · `STREAM_MISSING`   宿主压根没把响应体交出来（封装层把 `Response` 拆成了 `r.data`）；
+///  · `STREAM_INCOMPLETE` 吐过字之后半路断了，重发 = 同一句话在屏幕上打印两遍；
+///  · `STREAM_SILENT`     响应体到手了却一个字都没解出来（对面那台不认识 `stream`）。
+/// 这一档**不许点亮离线卡**：屏上写着「连不上服务器」而实际 200 都拿到了，
+/// 与今天刚拆掉的"超时被当断网"是同一类谎报（`ui/agent_view_model.dart` 的 TurnFinished
+/// 分支按这份名单分档）。`engine/agent_transport.dart` 的重试闸门也引用**这同一份**，
+/// 两处判据不许各抄一份 —— 名单漂了，重试与文案就会互相打架。
+const Set<String> kAgentSelfInflictedCodes = <String>{
+  'STREAM_MISSING',
+  'STREAM_INCOMPLETE',
+  'STREAM_SILENT',
+};
+
+/// 这句"像一句自我介绍"（真机那句「你好！我是 MusicBox 的创作助手…」）。
+///
+/// ⚠️ **这个函数现在没有生产调用点**（2026-11-28 更正，别再照着旧注释去砍服务器回的话）。
+/// 上面那段"命中之后按没答处置：出离线卡或出 [kAgentNoResultReply]"的判据**已经被拆掉了**：
+/// `ui/agent_view_model.dart` 的 TurnFinished 分支原先拿它当"这段正文不算回答"的理由，
+/// 而那条判据方向是反的 —— **这一步没有工具卡 ≠ 没有服务器背书，这段正文本身就是服务器回的**
+/// （`done` 已收到、逐字打完）。真机现场（小米13 2026-11-28 22:36）：留痕
+/// `ok deltas=40 chars=141` + `turn stop=AgentStopReason.completed text_chars=141`，
+/// 屏幕上出现的却是那句"没拿到结果" —— 那一支的实际效果是审查掉模型的开场白。
+/// 现在生产代码里非空正文一律上屏，真空收口（trim 后零字）才是唯一出 [kAgentNoResultReply] 的一支。
+///
+/// 函数本体留着，因为有两组钉子还指着它，删了那些回归用例就失去证据：
+///  · `test/agent_offline_honesty_test.dart`（它认得那句自我介绍，也**不误伤**正经干活的一句话）；
+///  · `test/agent_offline_screen_test.dart`（我们自己的那句诚实文案不许被它判成自我介绍；
+///    以及那 141 字**确实命中它** —— 这条正是"旧判据会把真回话砍掉"的反证）。
+/// 谁要再拿它当"这段不许上屏"的判据，请先想清楚上面那 141 字那一轮是谁在说话。
+bool agentLooksLikeSelfIntro(String? raw) {
+  final s = (raw ?? '').trim();
+  if (s.isEmpty || s.length > 160) return false; // 长了就不是一句自我介绍，是正经回答
+  final greets = s.contains('你好') || s.startsWith('嗨') || s.startsWith('欢迎');
+  final introduces = s.contains('我是') && (s.contains('助手') || s.contains('MusicBox'));
+  final offers = s.contains('可以陪') || s.contains('你可以直接') || s.contains('跟我说一句');
+  return (greets && (introduces || offers)) || (introduces && offers);
+}
+
+/// 服务端探针 `GET /v1/agent/status` 的**三态**读法（与服务端 core/agent_truth 同一口径）：
+/// `ok:false` 有两种含义 —— "有依据说不能" 与 "没依据"，端侧措辞必须分开。
+String agentStatusHeadline({required bool ok, required bool unverified, required String serverUrl}) {
+  final url = serverUrl.trim();
+  if (ok) return '服务器已连上，可以开始干活';
+  if (unverified) return '还没探到服务器的状态（${url.isEmpty ? '地址没设' : url}），我不能替它说"能"。';
+  return '连不上服务器（${url.isEmpty ? '地址没设' : url}），这一轮办不成事。';
+}

@@ -239,8 +239,17 @@ void main() {
     expect(find.text('谁来唱？'), findsOneWidget);
     expect(find.text('曲风偏哪边？'), findsOneWidget);
     expect(find.text('先定这三件事，之后就不用再问了'), findsWidgets);
-    // 推荐项高亮（recommended_idx）
-    expect(find.text('有推荐'), findsWidgets);
+    // 推荐项高亮（recommended_idx）—— 2026-11-29 任务 2：标题旁的「有推荐」徽章删了
+    // （与推荐项的青色下划线、状态行那句是同一件事念三遍），屏上只留下划线那一处。
+    // 徽章字样不许回潮；读屏用户那条线索（语义节点里的「AI 推荐」）必须还在。
+    expect(find.text('有推荐'), findsNothing);
+    final recLabels = tester
+        .widgetList<Semantics>(find.byType(Semantics))
+        .map((w) => w.properties.label ?? '')
+        .where((l) => l.contains('AI 推荐'))
+        .toList();
+    expect(recLabels, isNotEmpty,
+        reason: '徽章删了，"哪一项是推荐的"不许连读屏这条线索一起删掉');
     expect(controller.state.questions.length, 3);
     // 三题一次给齐，且不超过 3 题（ask_budget=3）
     session.emitAsk(limit: 3);

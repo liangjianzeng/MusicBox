@@ -3549,23 +3549,27 @@
         "tools?": "[{type:function,function:{name,description,parameters}}]，≤32 个，name 唯一",
         "max_tokens?": "64..2000（默认 1024）",
         "session_id?": "as_*（须属主本人；他人 404；broken 409）",
-        "turn_index?": "int（仅用于用量归因）"
+        "turn_index?": "int（仅用于用量归因）",
+        "thinking?": "bool，**缺省 false**：只有显式 true 才开思考。老包不带这个字段 ⇒ 必须按关处理（开了思考，reasoning 与正文抢同一份 max_tokens，实测一发 47–48s 且正文 0 字）",
+        "stream?": "bool，缺省 false。**不带这个键 = 今天的整段通路，响应形状一字不变**（向后兼容是硬要求）；true ⇒ 响应改走 text/event-stream"
       },
       "response": {
         "status": 200,
-        "body": "{session_id, choices:[{message:{content,reasoning,tool_calls?},finish_reason}], usage}"
+        "body": "{session_id, choices:[{message:{content,reasoning,tool_calls?},finish_reason}], usage}",
+        "stream": "text/event-stream；帧 = data: {json}\\n\\n，四种 t：session{session_id} / delta{text}（正文增量，**只含正文，思考的增量永不下发**）/ done{session_id,finish_reason,message,usage}（**权威全文**，含 tool_calls）/ error{code,message,status}；另有 : ping 心跳（每 10s，客户端忽略即可）"
       },
       "errors": [
         "UNAUTHORIZED",
         "NOT_FOUND",
         "BAD_REQUEST",
         "SESSION_BROKEN",
-        "SERVICE_UNAVAILABLE"
+        "SERVICE_UNAVAILABLE",
+        "BAD_GATEWAY"
       ],
       "credits": {
         "charged": 0
       },
-      "notes": "唯一端侧模型入口。响应刻意不含 model/endpoint/engine（v5.5.3）：客户端不该知道用的是哪个引擎。token 用量落 agent_usage（成本闸门要有可聚合账本，塞 audit 就得全表扫+逐行 parse）；单回合预估 >24000 → 413（拦在发出请求之前，回完再拦 token 已经花了）；账号累计超基准×FUSE_RATIO → 会话 broken + 409，文案不得许诺新开会话可重置。审计 agent.llm / agent.fuse。"
+      "notes": "唯一端侧模型入口。响应刻意不含 model/endpoint/engine（v5.5.3）：客户端不该知道用的是哪个引擎。token 用量落 agent_usage（成本闸门要有可聚合账本，塞 audit 就得全表扫+逐行 parse）；单回合预估 >24000 → 413（拦在发出请求之前，回完再拦 token 已经花了）；账号累计超基准×FUSE_RATIO → 会话 broken + 409，文案不得许诺新开会话可重置。审计 agent.llm / agent.fuse。上游 4xx/5xx 一律如实抛 BAD_GATEWAY（把故障演成\"模型没话说\"就是那句假客套的成因），但 tools/tool_choice 本身不合格导致的 400 除外（那种回合照常返回 null 走规则兜底）。空 tools 一律**不发**上游（vLLM 对 tools:[] 直接 400）。流式：上游带 stream_options.include_usage，token 读数在收尾帧带回，账本与整段通路记同一份；用户断开连接即刻 abort 上游；收尾帧没到（半截断线）⇒ 发 error 帧，绝不允许把半截正文当定稿；工具调用在流式下**整份**随 done.message.tool_calls 带回（分片只承载正文），\"这一轮有没有调工具\"永远以那份为准。审计：agent.llm 带 stream 标记；另有 agent.llm.no_result / agent.llm.stream_error。"
     },
     {
       "id": "C-API-AGENT-WEBSEARCH-CREATE-109",
@@ -3736,7 +3740,9 @@
       "path": "/v1/agent/proposals",
       "module": "agent.js",
       "auth": "user",
-      "authCalls": ["auth.userFromRequest"],
+      "authCalls": [
+        "auth.userFromRequest"
+      ],
       "contract": "v5.9",
       "gated": "createAgentMode 关 ⇒ 404",
       "request": {
@@ -3750,8 +3756,17 @@
         "status": "200（只发票）| 202（已开工）",
         "body": "200: {executed:false, ticket, params}；202: {executed:true, ticket, job_id, intent_id, params, reply}"
       },
-      "errors": ["UNAUTHORIZED", "NOT_FOUND", "BAD_REQUEST", "NOT_READY", "FORBIDDEN", "INTERNAL"],
-      "credits": { "charged": 0 },
+      "errors": [
+        "UNAUTHORIZED",
+        "NOT_FOUND",
+        "BAD_REQUEST",
+        "NOT_READY",
+        "FORBIDDEN",
+        "INTERNAL"
+      ],
+      "credits": {
+        "charged": 0
+      },
       "notes": "v5.9.9.5（2026-11-28 真机断头路的正解）：端侧 propose 工具物理上无写权限（方案 §3.3/§3.5），这条是它们唯一的宿主出口；此前服务端根本没有出票路由，于是工具回一句「等服务端出确认票」而那张票永远不来。三条规矩：① 草稿不落地；② 派单永远走票（确认走 gov.verifyAndConsumeTicket 五连校验：属主+hash+ver CAS+未过期+pending，重复 confirm 只回放不重派）；③ 模型给的 intent_id 一律不信（契约 v5.4.3）—— 查不到或不是本人就记 agent.proposal.foreign_intent 并就地建一张属主本人的卡（source_kind='agent'，ask_budget=3，source_text 用用户原话），真编号随票回带给模型。params.count/sec 是权威值（gen_params > 本次建议 > config.gen 默认），端侧界面与模型措言都必须念这一个数。本路由不自己碰账：真正开工只经 intentApi.generateIntentInternal → worksApi.dispatchMusic（审核→幂等→结算→入队同一事务）。审计 agent.proposal / agent.ticket.applied / agent.ticket.failed，kind=agent。"
     },
     {
@@ -3760,7 +3775,9 @@
       "path": "/v1/agent/tickets",
       "module": "agent.js",
       "auth": "user",
-      "authCalls": ["auth.userFromRequest"],
+      "authCalls": [
+        "auth.userFromRequest"
+      ],
       "contract": "v5.9",
       "gated": "createAgentMode 关 ⇒ 404",
       "request": {
@@ -3770,8 +3787,13 @@
         "status": 200,
         "body": "{tickets:[{ticket_id, action, status, ver, hash, session_id, intent_id, minutes, diff, reason, params, job_id, created_at, expires_at}]}"
       },
-      "errors": ["UNAUTHORIZED", "NOT_FOUND"],
-      "credits": { "charged": 0 },
+      "errors": [
+        "UNAUTHORIZED",
+        "NOT_FOUND"
+      ],
+      "credits": {
+        "charged": 0
+      },
       "notes": "挂在界面上的待确认票（scope='agent'，只按票主取；顺带把过期的 pending 扫成 expired）。重启 App 之后还得看得见，否则「待确认」会凭空消失变成第二条断头路。响应刻意不含模型名与任何账本字段。"
     },
     {
@@ -3780,7 +3802,9 @@
       "path": "/v1/agent/tickets/:id/confirm",
       "module": "agent.js",
       "auth": "user",
-      "authCalls": ["auth.userFromRequest"],
+      "authCalls": [
+        "auth.userFromRequest"
+      ],
       "contract": "v5.9",
       "gated": "createAgentMode 关 ⇒ 404",
       "request": {
@@ -3791,8 +3815,16 @@
         "status": "200（回放）| 202（首次办成）",
         "body": "{executed:true, replay?, ticket_id, action, job_id?, intent_id, params, reply}"
       },
-      "errors": ["UNAUTHORIZED", "NOT_FOUND", "TICKET_UNUSABLE", "NOT_READY", "INTERNAL"],
-      "credits": { "charged": 0 },
+      "errors": [
+        "UNAUTHORIZED",
+        "NOT_FOUND",
+        "TICKET_UNUSABLE",
+        "NOT_READY",
+        "INTERNAL"
+      ],
+      "credits": {
+        "charged": 0
+      },
       "notes": "用户点「就按这张票办」的唯一落点（契约 v5.5.11：派单永远走票，未确认不派单；重复 confirm 返回同一 ticket/job，不重派不重结）。终态票只回放（succeeded/consumed ⇒ 200 replay），failed 回原话让用户重提一次，pending 才走 verifyAndConsumeTicket。执行后把票改写成 succeeded/failed 并留 job_id/reply/failure_code —— 重启后「这一单到底办没办成」有处可查。审计 agent.ticket.succeeded / agent.ticket.failed。"
     },
     {
@@ -3801,7 +3833,9 @@
       "path": "/v1/agent/tickets/:id/deny",
       "module": "agent.js",
       "auth": "user",
-      "authCalls": ["auth.userFromRequest"],
+      "authCalls": [
+        "auth.userFromRequest"
+      ],
       "contract": "v5.9",
       "gated": "createAgentMode 关 ⇒ 404",
       "request": {},
@@ -3809,8 +3843,13 @@
         "status": 200,
         "body": "{ok:true}"
       },
-      "errors": ["UNAUTHORIZED", "NOT_FOUND"],
-      "credits": { "charged": 0 },
+      "errors": [
+        "UNAUTHORIZED",
+        "NOT_FOUND"
+      ],
+      "credits": {
+        "charged": 0
+      },
       "notes": "用户不要这一步（pending→denied，只按票主，gov.denyTicket）。拍板权在人既包括同意也包括不要：不给拒绝的那条路，用户就只能干等着那张票。"
     },
     {
@@ -4062,6 +4101,36 @@
         "charged": 0
       },
       "notes": "建卡+预填+首轮题；后续 answer/patch/generate 全走既有意图卡内核（事务/限流/审核零豁免）；出歌经 POST /v1/intent/:id/generate 计费不变，lineage='replica'。"
+    },
+    {
+      "id": "C-API-AGENT-STATUS-127",
+      "method": "GET",
+      "path": "/v1/agent/status",
+      "module": "agent.js",
+      "auth": "user",
+      "authCalls": [
+        "requireAgent(userFromRequest + featureOn('createAgentMode')，灰度关=404)"
+      ],
+      "contract": "v5.9",
+      "gated": "createAgentMode 关 ⇒ 404",
+      "request": {},
+      "response": {
+        "ok": "bool|null（null=没探过，不冒充能干活）",
+        "verified": "bool",
+        "reason": "string|null",
+        "can": "string[]",
+        "cannot": "string[]",
+        "retry_after_ms": "int|null",
+        "llm_probed_at": "iso|null"
+      },
+      "errors": [
+        "401 未登录",
+        "404 灰度关"
+      ],
+      "credits": {
+        "charged": 0
+      },
+      "notes": "只回事实位，句子归端侧；'没探过'=ok:null+verified:false。供端侧离线卡与进行中态说实话用。"
     }
   ]
 }

@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/state.dart';
+import '../../../core/connectivity.dart';
 import '../../create/style_options.dart';
+import '../engine/agent_offline_copy.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 第 0 段 · 引擎对接面（集成时**只改这一段**）
@@ -110,6 +112,28 @@ class AssistantTextDelta extends AgentEvent {
   final String text;
 }
 
+/// 正文**定稿**：用这一份**覆盖**草稿，而不是往尾巴上追加。
+///
+/// 为什么非要多这一个事件（清单上原本只有 `AssistantTextDelta` 一条，追加语义）：
+/// 引擎现在两条腿一起发 —— 过程中一串 [AssistantTextDelta]（追加）+ 收尾一条全文（定稿）。
+/// 收尾那条若还走追加语义，屏幕上就会把整段话**打印两遍**；若干脆不发，尾巴上少了哪一帧
+/// 也没人补得回来。定稿必须能既"补齐"又"不重复"，那就只能是覆盖语义。
+/// 没有增量过程时（整段通路 / 兜底那句），草稿本来是空的，覆盖与追加等价 —— 老行为不变。
+class AssistantTextFinal extends AgentEvent {
+  const AssistantTextFinal(this.text);
+  final String text;
+}
+
+/// 「现在正在干什么」的一行进行中提示（2026-11-28）。
+///
+/// 来源只有引擎自己写的人话 `userLabel`（`step/start`、`tool/call`…），界面不发明句子。
+/// 它解决的是"从按下发送到一个字都没出来"那几秒：那时屏幕上原本只有三个静止的点，
+/// 用户无法区分"在想"、"在排队"和"死了"。
+class AssistantActivity extends AgentEvent {
+  const AssistantActivity(this.label);
+  final String label;
+}
+
 class ToolCallRequested extends AgentEvent {
   const ToolCallRequested(this.call);
   final AgentToolCall call;
@@ -122,6 +146,8 @@ class ToolResultReceived extends AgentEvent {
     this.summary,
     this.skipped = false,
     this.label,
+    this.toolName,
+    this.serverBacked = true,
   });
 
   final String toolCallId;
@@ -137,7 +163,43 @@ class ToolResultReceived extends AgentEvent {
   /// 这几类结果**不会**先来一条 [ToolCallRequested]，界面若只认"已存在的步骤"就会整条丢掉 ——
   /// 真机上"模型明明试过了，屏幕上连一张卡都没出现过"就是这么来的。
   final String? label;
+
+  /// 引擎内部的工具名。**只用于判 `localOnly` 与挑文案，绝不上屏**（§11.5）。
+  /// 没有开头那条 [ToolCallRequested] 的步骤（被跳过 / 入参不合格）全靠它才知道是哪一步。
+  final String? toolName;
+
+  /// 这一步有没有**服务器背书**（真打过一次服务器）。
+  ///
+  /// 缺省 `true` 但调用方必须自证：`load_skill` 读 APK 内置手册一个字节都不出网，
+  /// 它 `ok=true` 也**不配**亮成功态（真机上那张「我翻出常用的做法 · 办好了」就是这么点绿的）。
+  /// 判据一律走 `engine/agent_offline_copy.dart` 的 `agentToolIsServerBacked()`。
+  final bool serverBacked;
 }
+
+/// 引擎把某一步**查清楚之后**补上来的准确名字（2026-11-28 离线整改）。
+///
+/// 为什么非要这么一条：`load_skill` 的 `activityLabel` 是写死在工具上的那一句
+/// 「我翻出这套做法」，它到屏幕上的时候我们还不知道模型翻的是**哪一份**手册 ——
+/// 于是同屏三张卡念的是同一句含糊话（老板判词「不知所谓」）。引擎随后会发一条
+/// `AgentSkillLoaded` 带真名，防腐层把它转成这一条，界面就把那张卡改成点名的一份。
+/// 名字念不出来就别占一张卡：这是这轮的红线。
+class StepManualLoaded extends AgentEvent {
+  const StepManualLoaded({
+    required this.toolCallId,
+    required this.skillName,
+    this.deduped = false,
+  });
+
+  final String toolCallId;
+
+  /// 引擎台账里的那份手册名（内置集共三份：`interview-opening` / `genre-recipe` /
+  /// `voice-casting`；服务端下发的用别的名字）。界面按它出**人话**名，不外泄内部名。
+  final String skillName;
+
+  /// 同会话已装载过（去重命中）：这一趟没取新东西，文案不许说"又取到一份"。
+  final bool deduped;
+}
+
 
 class TurnFinished extends AgentEvent {
   const TurnFinished({
@@ -147,6 +209,8 @@ class TurnFinished extends AgentEvent {
     this.gated = false,
     this.mode,
     this.notice,
+    this.transportFailed = false,
+    this.transportCode,
   });
 
   final bool ok;
@@ -164,6 +228,19 @@ class TurnFinished extends AgentEvent {
   final String? mode;
 
   final String? notice;
+
+  /// 这一轮是**连不上后台**收的口（防腐层按 `AgentStopReason.transport` 填）。
+  ///
+  /// 为什么界面上要单独有这一位：护栏（409）、内容被拦（502）、灰度没开（403/404）
+  /// 都不是断网，把它们一律渲染成"离线那一屏"就是把用户往拔网线的方向推。
+  final bool transportFailed;
+
+  /// 传输收口时 `AgentTransportException.code`（其余为 null）。
+  ///
+  /// 有 `transportFailed` 才谈得上它：[kAgentSelfInflictedCodes] 里的码是
+  /// **连上了、200 也拿到了、我们没接住** —— 那一档不点亮离线卡（屏上念「连不上服务器」
+  /// 就是谎报），只给实话 + 一颗用户主动点的「重试」。判据落在名单上，不拿码字符串现编 if。
+  final String? transportCode;
 }
 
 class NeedsUserAnswer extends AgentEvent {
@@ -337,7 +414,10 @@ String agentHumanToolLabel(String name) {
     'memory_set': '我记下了你的偏好',
     'memory_get': '我看了看你的偏好',
     'memory_delete': '我删掉了那条偏好',
-    'load_skill': '我翻出常用的做法',
+    // `load_skill` 读的是 APK 里自带的那几份做法，一个字节都不出网 —— 标题就不许写成
+    // 一件"办成了"的事（旧文案「我翻出常用的做法」+ 状态字「办好了」是老板那句「不知所谓」
+    // 的直接来源）。真名由 [StepManualLoaded] 补上来（见 [agentManualCardText]）。
+    'load_skill': '翻出本机自带的一份做法',
     // 提问卡这一步必须有一句自己的人话：落到兜底那句「助手正在办一件事」，
     // 用户会不知道屏幕上突然出现的三张卡片是谁在问什么（§11.5：步骤要说人话）。
     'agent.ask_user': '我把要问你的事列成了选项',
@@ -357,6 +437,36 @@ String agentHumanToolLabel(String name) {
   // 未知工具一律收敛成一句人话：宁可含糊，也不外泄内部名（§11.5）。
   return '助手正在办一件事';
 }
+
+/// APK 自带的那三份做法：内部名 → （人话名，它到底是干什么用的）。
+///
+/// 内置集只有这三份（`skills/builtin_skills.dart`）。为什么要**点名 + 说用途**：
+/// 同屏三张卡都念「我翻出这套做法」，用户读完仍然不知道它翻了什么、翻了有什么用，
+/// 而它其实一个字都没出网 —— 要么别出这张卡，要么就把是哪一份、干什么用说清。
+const Map<String, (String, String)> _kAgentBuiltinManuals =
+    <String, (String, String)>{
+  'interview-opening': ('开场三问', '按它一次问齐情绪、谁来唱、曲风'),
+  'genre-recipe': ('曲风配方', '按它定 BPM 与配器，只用平台真有的说法'),
+  'voice-casting': ('人声选角', '按它把人声与性别单独落位，不被曲风挤掉'),
+};
+
+/// 一张"翻手册"的卡该念出来的标题与结果行（见 [StepManualLoaded]）。
+///
+/// 标题 = 动词 + 具体对象（哪一份），结果行 = 拿到什么、拿来干什么。两行不许同义重复。
+({String label, String detail}) agentManualCardText(String skillName,
+    {bool deduped = false}) {
+  final name = skillName.trim();
+  final known = _kAgentBuiltinManuals[name];
+  final who = known != null ? '《${known.$1}》' : '《$name》';
+  final purpose = known?.$2 ?? '按这份手册往下做';
+  return (
+    // 去重命中 = 这一趟什么都没新取，只是提醒模型照上文做 —— 卡上就得这么说，
+    // 不许再念一遍"翻出了什么"（那又是一次同义复读）。
+    label: deduped ? '$who刚才已翻过' : '翻出$who这份做法',
+    detail: deduped ? '这一趟没取新东西，照上文那份做' : purpose,
+  );
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 第 2 段 · UI 视图模型（界面只认这一段）
@@ -465,12 +575,42 @@ class AgentStep {
     required this.label,
     required this.state,
     this.detail,
+    this.truth = AgentStepTruth.working,
+    this.toolName = '',
   });
 
   final String id;
   final String label;
   final AgentStepState state;
   final String? detail;
+
+  /// 这张卡此刻的**真相** —— 状态字与配色只认它（见 `ui/agent_step_tile.dart` 的 `_dot`）。
+  ///
+  /// 为什么不能只看 [state]：真机上 `state=done` 是由「引擎回了个 ok」推出来的，
+  /// 既不看连通性、也不问这一步有没有服务器背书，于是断网那一屏照样并排挂着两张绿卡
+  /// 「办好了」。**成功态只有 [AgentStepTruth.serverDone] 配亮**（`agentMayShowSuccess()`）。
+  final AgentStepTruth truth;
+
+  /// 引擎内部的工具名。**只用于判 localOnly / 挑文案，绝不上屏**（§11.5）。
+  final String toolName;
+
+  AgentStep copyWith({
+    String? label,
+    AgentStepState? state,
+    String? detail,
+    bool clearDetail = false,
+    AgentStepTruth? truth,
+    String? toolName,
+  }) {
+    return AgentStep(
+      id: id,
+      label: label ?? this.label,
+      state: state ?? this.state,
+      detail: clearDetail ? null : (detail ?? this.detail),
+      truth: truth ?? this.truth,
+      toolName: toolName ?? this.toolName,
+    );
+  }
 }
 
 /// 简报里的一行「将要生效」的参数。value 必须是人话，键名不外泄。
@@ -538,6 +678,11 @@ class AgentUiState {
     this.confirmed = false,
     this.error,
     this.mode,
+    this.thinkingClock,
+    this.activityLabel,
+    this.offline = false,
+    this.offlineServerUrl,
+    this.lastFailedText,
   });
 
   final List<AgentChatEntry> entries;
@@ -563,8 +708,34 @@ class AgentUiState {
   final String? error;
   final String? mode;
 
+  /// 「助手在想」的秒表 —— 按下发送那一刻起表，回合收尾停表（null = 没在等）。
+  ///
+  /// 为什么是 [Stopwatch] 而不是 `DateTime`：widget 测试里只有 Stopwatch 走 FakeAsync 的假时钟，
+  /// 拿 `DateTime.now()` 写出来的计时条在测试里永远停在 0 秒，"秒级进行中态"就等于没测到。
+  final Stopwatch? thinkingClock;
+
+  /// 当前在干什么（**只**取引擎自己写的人话 `userLabel`，例：'正在整理下一步'）。
+  /// null = 引擎没说，界面用它自己那句默认的「助手在想…」。
+  final String? activityLabel;
+
+  /// 连不上后台（`sessionProvider.netOnline` + 常驻连通性判据，或这一轮按 transport 收的口）。
+  ///
+  /// 真机上这一位从来没有过：智能体页根本不读连通性，于是顶部红横幅写着连不上、
+  /// 底下照样给用户一个能打的输入框、一张绿卡、一句客套话（离线整改 §二 / §六）。
+  final bool offline;
+
+  /// 离线卡上要**原样念出来**的那个地址（`configProvider.baseUrl`）。空串 = 地址没设。
+  final String? offlineServerUrl;
+
+  /// 没发出去 / 没办成的那**一句原话**。它是「重试」的弹药：点重试 = 原样重发这一句。
+  final String? lastFailedText;
+
   bool get busy => sending || confirming;
   bool get hasDraftText => (draft?.content?.trim().isNotEmpty ?? false);
+
+  /// 「已经发出去了，但一个字都还没回来」—— 这一段就是老板说的"跟卡死了一样"。
+  /// 界面上这一位必须**在动**：转的图标 + 走字的秒数，一个都不能少。
+  bool get awaitingFirstCharacter => busy && !hasDraftText;
   /// 简报卡出现条件**不含价格**：没定下参数之前，不该为了念账本而把卡撑出来。
   bool get showBrief => briefRows.isNotEmpty || ticket != null;
 
@@ -614,6 +785,15 @@ class AgentUiState {
     String? error,
     bool clearError = false,
     String? mode,
+    Stopwatch? thinkingClock,
+    bool clearThinkingClock = false,
+    String? activityLabel,
+    bool clearActivity = false,
+    bool? offline,
+    String? offlineServerUrl,
+    bool clearOfflineServerUrl = false,
+    String? lastFailedText,
+    bool clearLastFailedText = false,
   }) {
     return AgentUiState(
       entries: entries ?? this.entries,
@@ -633,6 +813,14 @@ class AgentUiState {
       confirmed: confirmed ?? this.confirmed,
       error: clearError ? null : (error ?? this.error),
       mode: mode ?? this.mode,
+      thinkingClock: clearThinkingClock ? null : (thinkingClock ?? this.thinkingClock),
+      activityLabel: clearActivity ? null : (activityLabel ?? this.activityLabel),
+      offline: offline ?? this.offline,
+      offlineServerUrl: clearOfflineServerUrl
+          ? null
+          : (offlineServerUrl ?? this.offlineServerUrl),
+      lastFailedText:
+          clearLastFailedText ? null : (lastFailedText ?? this.lastFailedText),
     );
   }
 }
@@ -653,10 +841,13 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     int askBudget = kAgentAskBudget,
     AgentTicketGateway? tickets,
     StyleCatalog? styleCatalog,
+    bool Function()? isOnline,
+    this.baseUrl = '',
   })  : _session = session,
         _askBudget = askBudget,
         _tickets = tickets,
         _catalog = styleCatalog ?? StyleCatalog.fallback,
+        _isOnline = isOnline ?? _alwaysOnline,
         super(const AgentUiState()) {
     _sub = _session.events.listen(_onEvent, onError: (Object e) {
       state = state.copyWith(
@@ -671,7 +862,42 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   final AgentSession _session;
   final int _askBudget;
   final AgentTicketGateway? _tickets;
-  final StyleCatalog _catalog;
+  // 不再是 final：远程配置晚到时由接线方 `updateStyleCatalog` **就地换**，
+  // 而不是重建控制器（重建 = 把用户刚发出去的那句话连气泡一起抹掉，见 agentUiProvider 的注释）。
+  StyleCatalog _catalog;
+
+  /// 连通判据（由 `agentUiProvider` 从 `sessionProvider.netOnline` + 常驻连通性注入）。
+  ///
+  /// 默认"在线"是给**单测**的：那些用例自己造会话、自己决定成不成，界面凭空判它离线就是假离线。
+  /// 真机上这一位一定被接线方填上 —— 智能体唯一的出口是 `POST /v1/agent/llm`，
+  /// 断网 100% 失败，却照旧给一个能打的输入框 + 一张绿卡，那就是"演"（离线整改 §六.2）。
+  final bool Function() _isOnline;
+
+  /// 在连的服务器地址（`configProvider.baseUrl`）。离线卡上要原样念出来排障用。
+  final String baseUrl;
+
+  static bool _alwaysOnline() => true;
+
+  /// 接线方（`agentUiProvider` 的 `ref.listen`）在远程配置**晚到**时把风格目录换进来。
+  ///
+  /// 刻意**不**通知界面：目录只在出票时做风格词校验，屏上没有它的呈现 ——
+  /// 更不许它的到达变成控制器重建的由头（那会清空整片聊天流，2026-11-28 小米13 实锤）。
+  void updateStyleCatalog(StyleCatalog catalog) {
+    _catalog = catalog;
+  }
+
+  /// 此刻连不连得上。**读不到判据时按"在线"放行**：宁可让引擎去撞、由失败分支说实话，
+  /// 也不凭空对用户说"连不上"——那是把没依据的猜测当成事实，正是这轮要修的那种病。
+  bool _online() {
+    try {
+      return _isOnline();
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// 最近一次真按过发送的那句话 —— 「重试」要原样重发的就是它（不是重开一页、不是清空重来）。
+  String? _lastUserText;
 
   /// 界面读状态的唯一入口（`state` 是 StateNotifier 的 protected 成员，
   /// 只允许子类与测试访问；widget 一律走这个只读快照）。
@@ -699,30 +925,90 @@ class AgentUiController extends StateNotifier<AgentUiState> {
 
   // ── 用户动作 ────────────────────────────────────────────────────────────
 
-  Future<void> send(String text) async {
+  /// 发一句话给引擎。
+  ///
+  /// 返回值 = 这句话**真进了引擎**没有。`false` 时调用方（输入区）**必须**把自己框里的字
+  /// 留着 —— 真机上按了发送、字没了、屏幕上什么都没发生，是这次判词里"感觉干不了活"的原文。
+  ///
+  /// [echoUser] = 要不要把这句话作为用户气泡贴上屏。`retryLast()` 传 false：那句话上一轮
+  /// 已经在屏幕上了，再贴一条就是同一句话并排两遍。
+  Future<bool> send(String text, {bool echoUser = true}) async {
     final t = text.trim();
-    if (t.isEmpty || state.busy) return;
+    if (t.isEmpty || state.busy) return false;
+    if (echoUser) _push(AgentEntryRole.user, t);
+    _lastUserText = t;
+
+    // ── 离线闸（2026-11-28 离线整改 §六.2）────────────────────────────────
+    // 离线时智能体**没有任何本地能力**：唯一的出口是服务端那一跳，断网 100% 失败。
+    // 不进引擎 = 省掉一次注定失败的往返、以及一张凭空点绿的卡；
+    // 不吞字 = 原话留在 lastFailedText + 输入框里；给出路 = 「重试」这颗钮 + 那张离线卡。
+    if (!_online()) {
+      _push(AgentEntryRole.notice, kAgentOfflineKeptDraft);
+      state = state.copyWith(
+        offline: true,
+        offlineServerUrl: baseUrl,
+        lastFailedText: t,
+        sending: false,
+        phase: AgentPhase.idle,
+        clearDraft: true,
+        clearThinkingClock: true,
+        clearActivity: true,
+      );
+      return false;
+    }
+
     _workStarted = false;
     _workCount = null;
     _ticketPending = false;
-    _push(AgentEntryRole.user, t);
+    // 起表：从这一秒起到第一个字回来之间，屏幕上必须有个**在动**的东西（转的图标 + 走字的秒数）。
+    // 三个静止的点之所以像"卡死"，不是因为没内容，是因为没有任何证据表明它还活着。
+    final clock = Stopwatch()..start();
     state = state.copyWith(
       entries: state.entries,
       sending: true,
       phase: AgentPhase.thinking,
       clearError: true,
       clearDraft: true,
+      thinkingClock: clock,
+      activityLabel: '助手在想…',
+      // 真发出去了，就不再欠用户一张离线卡；上一轮留下的"等重试"标记也一并收掉。
+      offline: false,
+      clearOfflineServerUrl: true,
+      clearLastFailedText: true,
     );
     try {
       await _session.send(t);
     } catch (_) {
-      _fail('没发出去，检查一下网络再试一次');
+      // 这句原话留着：这颗钮点下去还得能把**同一句**再发一次。
+      _fail('没发出去，检查一下网络再试一次', keepText: t);
     } finally {
       if (state.sending) {
         state = state.copyWith(sending: false, phase: AgentPhase.idle);
       }
     }
+    return true;
   }
+
+  /// 「重试」= 把刚才那句**原样**再发一次（不是重开一页、不是清空重来、更不是换个说法）。
+  ///
+  /// 这颗钮永远点得动：连不上时它会把这一屏的实情再说一遍（并顺手清掉已经过时的离线标记），
+  /// 而不是灰在屏幕上等用户去杀进程。
+  Future<void> retryLast() async {
+    final t = (state.lastFailedText ?? _lastUserText ?? '').trim();
+    if (t.isEmpty) {
+      // 手上没有可重发的原话（例如一进来就断网）。点它至少要如实回一句现在是什么状态 ——
+      // 一句"点了没反应"的钮，和一颗灰掉的钮一样是死路。
+      final up = _online();
+      _push(
+        AgentEntryRole.notice,
+        agentStatusHeadline(ok: up, unverified: false, serverUrl: baseUrl),
+      );
+      if (up) state = state.copyWith(offline: false, clearOfflineServerUrl: true);
+      return;
+    }
+    await send(t, echoUser: false);
+  }
+
 
   /// 选项作答：本地立刻回显（不等网络），再落服务端。
   Future<void> selectOption(int qIdx, int optionIdx, {bool silent = false}) async {
@@ -770,6 +1056,19 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   Future<void> confirmBrief() async {
     final gate = state.confirmGate;
     if (!gate.enabled || state.busy) return;
+    // 离线时这颗钮点下去**办不成任何事**（出票、派单全在服务端）。那就明说没发出去，
+    // 并且不许把"拍过板"这件事偷偷记下来 —— 否则恢复在线后那一趟会拿着一次
+    // 用户根本没真正按成的授权直接开工。
+    if (!_online()) {
+      _push(AgentEntryRole.notice, kAgentOfflineKeptDraft);
+      state = state.copyWith(
+        offline: true,
+        offlineServerUrl: baseUrl,
+        confirming: false,
+        phase: AgentPhase.idle,
+      );
+      return;
+    }
     // 「会话」与「拍板授权」是两件事：宿主实现了才认，没实现就当没这个能力
     // （测试里的假会话、以及灰度没接线的会话都走这条 —— 缺能力必须退化成"再点一次"，
     //   而不是把用户困在一张点了没反应的卡上）。
@@ -878,22 +1177,54 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   void _onEvent(AgentEvent e) {
     switch (e) {
       case TurnStarted():
+        // 上一轮还挂在 running 的卡：**没等到结果就是没等到结果**。
+        //
+        // 这里原来那四行把 `running` 直接提成 `done`（= 状态字「办好了」），旧卡又不清屏 ——
+        // 老板那句「顶部那堆不知所谓」和断网那一屏并排的绿卡，根就在这一处：
+        // 我们替一个从没回过话的步骤宣布了"办成"。现在它说真话：没等到结果，标 skipped + failed。
         state = state.copyWith(
           phase: AgentPhase.thinking,
           sending: true,
           clearDraft: true,
           clearError: true,
           steps: <AgentStep>[
-            ...state.steps.map((s) =>
-                s.state == AgentStepState.running
-                    ? AgentStep(id: s.id, label: s.label, state: AgentStepState.done, detail: s.detail)
-                    : s),
+            ...state.steps.map((s) => s.state == AgentStepState.running
+                ? s.copyWith(
+                    state: AgentStepState.skipped,
+                    truth: AgentStepTruth.failed,
+                    detail: '没等到结果',
+                  )
+                : s),
           ],
         );
 
       case AssistantTextDelta(:final text):
         final d = (state.draft ?? const AgentTurnDraft()).withDelta(text);
-        state = state.copyWith(draft: d, phase: AgentPhase.thinking);
+        state = state.copyWith(
+          draft: d,
+          phase: AgentPhase.thinking,
+          // 第一个字已经回来了，进行中那一行从"在想"改成"在说"（计时条继续走，不许停）。
+          activityLabel: '助手正在说…',
+        );
+
+      case AssistantTextFinal(:final text):
+        // 定稿 = **覆盖**草稿（见 [AssistantTextFinal] 的成因）。空定稿不覆盖：
+        // 宁可能保留已经流出去的字，也不把它抹成空白装作没说过。
+        final t = text.trim();
+        if (t.isEmpty) break;
+        state = state.copyWith(
+          draft: AgentTurnDraft(
+            content: text,
+            reasoning: state.draft?.reasoning,
+            toolCalls: state.draft?.toolCalls ?? const <AgentToolCall>[],
+          ),
+          phase: AgentPhase.thinking,
+        );
+
+      case AssistantActivity(:final label):
+        final l = label.trim();
+        if (l.isEmpty) break;
+        state = state.copyWith(activityLabel: agentHuman(l));
 
       case ToolCallRequested(:final call):
         final step = AgentStep(
@@ -904,36 +1235,83 @@ class AgentUiController extends StateNotifier<AgentUiState> {
               ? agentHuman(call.label!)
               : agentHumanToolLabel(call.name),
           state: AgentStepState.running,
+          // 进行中这一档是**唯一**允许在结果回来之前就显示的状态字（'正在办'）：
+          // 它说的是"我们确实把这一跳发出去了"，不是"它办成了"。
+          truth: AgentStepTruth.working,
+          toolName: call.name,
         );
         state = state.copyWith(
           steps: <AgentStep>[...state.steps, step],
           draft: (state.draft ?? const AgentTurnDraft()).withTool(call),
           phase: AgentPhase.thinking,
+          // 顶部那一行跟着换成"这一步在办什么"（引擎给的人话），不是笼统的"在想"。
+          activityLabel: step.label,
         );
 
-      case ToolResultReceived(:final toolCallId, :final ok, :final summary, :final skipped, :final label):
-        final stepState =
-            skipped || !ok ? AgentStepState.skipped : AgentStepState.done;
+      case ToolResultReceived(
+            :final toolCallId,
+            :final ok,
+            :final summary,
+            :final skipped,
+            :final label,
+            :final toolName,
+            :final serverBacked,
+          ):
+        // 状态字先由**真相**决定，再倒推界面状态 —— 旧写法是 `ok ? done : skipped`，
+        // 既不看连通性也不看服务器背书，于是本机翻出一段文字也亮绿灯（真机那张「办好了」）。
         final known = state.steps.any((s) => s.id == toolCallId);
+        var name = (toolName ?? '').trim();
+        if (name.isEmpty) {
+          for (final s in state.steps) {
+            if (s.id == toolCallId && s.toolName.isNotEmpty) {
+              name = s.toolName;
+              break;
+            }
+          }
+        }
+        // `serverBacked` 由防腐层填，但界面这边**不指望它**：判据方向是自证，不是默认清白
+        // —— 名字落在 `kAgentLocalOnlyTools`（`load_skill`：读 APK 内置手册，一个字节不出网）
+        // 的这一步，就算事件里写着 serverBacked=true 也不给它服务器背书。
+        // 少这一层，防腐层哪天漏填一个参数，那张绿卡就又回来了。
+        final online = _online();
+        final truth = agentStepTruth(
+          toolName: name,
+          ok: ok && !skipped,
+          serverBacked:
+              serverBacked && agentToolIsServerBacked(name, remoteReached: online),
+          online: online,
+        );
+        final stepState = switch (truth) {
+          AgentStepTruth.serverDone => AgentStepState.done,
+          AgentStepTruth.working => AgentStepState.running,
+          _ => AgentStepState.skipped,
+        };
+        final openLabel = known
+            ? state.steps.firstWhere((s) => s.id == toolCallId).label
+            : ((label?.trim().isNotEmpty ?? false)
+                ? agentHuman(label!)
+                : '助手试了一步，没走通');
+        final detail = _agentResultDetail(summary, openLabel);
         state = state.copyWith(
           steps: <AgentStep>[
             ...state.steps.map((s) => s.id == toolCallId
-                ? AgentStep(
-                    id: s.id,
-                    label: s.label,
+                ? s.copyWith(
                     state: stepState,
-                    detail: summary == null ? null : agentHuman(summary),
+                    truth: truth,
+                    detail: detail,
+                    clearDetail: detail == null,
+                    toolName: name.isEmpty ? null : name,
                   )
                 : s),
             // 没有开头却有结果 = 引擎确实试过了这一步，界面必须留痕，不许整条吞掉。
             if (!known)
               AgentStep(
                 id: toolCallId,
-                label: (label?.trim().isNotEmpty ?? false)
-                    ? agentHuman(label!)
-                    : '助手试了一步，没走通',
+                label: openLabel,
                 state: stepState,
-                detail: summary == null ? null : agentHuman(summary),
+                detail: detail,
+                truth: truth,
+                toolName: name,
               ),
           ],
         );
@@ -943,12 +1321,77 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           _push(AgentEntryRole.notice, '有一步没办成，我换个说法再试');
         }
 
+      case StepManualLoaded(:final toolCallId, :final skillName, :final deduped):
+        // 「我翻出这套做法」→ 点名是哪一份、干什么用。说不出来路的一张卡就是老板那句「不知所谓」。
+        final step = _stepById(toolCallId);
+        if (step == null) break;
+        final card = agentManualCardText(skillName, deduped: deduped);
+        state = state.copyWith(
+          steps: <AgentStep>[
+            ...state.steps.map((s) => s.id == toolCallId
+                ? s.copyWith(
+                    label: agentHuman(card.label),
+                    detail: agentHuman(card.detail),
+                    // 内置手册一个字节都没出网：这一趟**没有**服务器背书，就不配成功态。
+                    // 直接给这一档、不从 state 反推 —— 引擎只在工具**真回话**时才发这条事件，
+                    // 而"回了话"在我们这儿是 localOnly（不是 done，也不是 failed）。
+                    truth: AgentStepTruth.localOnly,
+                  )
+                : s),
+          ],
+        );
+
       case NeedsUserAnswer(:final questions, :final lead):
         applyQuestions(questions, lead: lead);
 
-      case TurnFinished(:final reply, :final mode, :final notice):
+      case TurnFinished(
+            :final reply,
+            :final mode,
+            :final notice,
+            :final transportFailed,
+            :final transportCode,
+          ):
+        // 只有**真没连上**才换成离线那一屏；护栏 / 内容被拦 / 灰度没开各有各的实话。
+        //
+        // 再分一档（2026-11-29，lead 拍板）：**端侧自伤码**（`STREAM_SILENT` / `STREAM_INCOMPLETE`
+        // / `STREAM_MISSING` —— 连上了、200 也拿到了，是我们没接住响应）不点亮离线卡。
+        // 那一档念「连不上服务器，智能体这会儿干不了活」是谎报 —— 与今天刚拆掉的
+        // "超时被当断网"同一类错。判据用 `kAgentSelfInflictedCodes` 这份名单（与传输层
+        // 的重试闸门同源），不拿 code 字符串现编一堆 if。屏上留：真空收口那句实话
+        // （[kAgentNoResultReply]，锅在我们）+  composer 那颗用户主动点的「重试」
+        // （`lastFailedText` 留住原话，`_SendButton` 据此翻成重试）。
+        final selfInflicted =
+            transportFailed && kAgentSelfInflictedCodes.contains(transportCode);
+        final hardOffline = transportFailed && !selfInflicted;
         final text = (reply ?? state.draft?.content ?? '').trim();
-        if (text.isNotEmpty) {
+        // 题已经挂在用户眼前 = 这一轮在等人，不是在等模型：那时沉默是正当的，
+        // 不许在旁边补一句"没拿到结果"把提问卡说成失败（用户会以为答了也没用）。
+        final awaitingUser = state.questions.isNotEmpty && !state.questionsAnswered;
+        // 判据只看一件事：**这一轮到底有没有拿到正文**。
+        //
+        // 这里原来还有一支「像不像自我介绍」：正文命中 [agentLooksLikeSelfIntro] 且本轮没有
+        // `serverDone` 的步骤、也没有票，就把整段换成 [kAgentNoResultReply]。方向用反了 ——
+        // **这一步没有工具卡 ≠ 没有服务器背书：这段正文本身就是服务器回的**（`done` 已收到、
+        // 逐字打完）。而本仓库里根本没有本地 transport（`lib/` 下只有一个
+        // `implements AgentTransport`，就是打 `/v1/agent/llm` 的那个），所以"模型自我介绍"
+        // 只可能来自服务器：那一支的实际效果是**审查掉模型的开场白**。
+        // 真机现场（小米13 2026-11-28 22:36）：`ok deltas=40 chars=141` +
+        // `turn stop=AgentStopReason.completed projected_ok=true text_chars=141`，
+        // 屏幕上出现的却是那句"没拿到结果"。要开场白别那么客套，去改 `src/server/prompts/*`。
+        //
+        // 留下的只有**真空收口**这一支：trim 后零字 = 我们确实没拿到东西，必须说话（旧写法是
+        // "非空才贴"，于是整屏什么都不出现 = 老板那句「跟卡死了一样」），而且锅在我们这边。
+        if (text.isEmpty) {
+          // **连着重复合并**：传输失败的一轮会来**两条** TurnFinished（引擎收尾那条 +
+          // 防腐层的降级补发），两条都是零正文时这句会被贴两遍 —— 第二遍没有任何新信息，
+          // 并排两条一样的气泡正是"念两遍"那一族。屏上已有这句时不再重复。
+          final alreadySaid = state.entries.isNotEmpty &&
+              state.entries.last.role == AgentEntryRole.assistant &&
+              state.entries.last.text == kAgentNoResultReply;
+          if (!awaitingUser && !alreadySaid) {
+            _push(AgentEntryRole.assistant, kAgentNoResultReply);
+          }
+        } else {
           _push(AgentEntryRole.assistant, agentHuman(text));
         }
         if (notice != null && notice.trim().isNotEmpty) {
@@ -957,13 +1400,22 @@ class AgentUiController extends StateNotifier<AgentUiState> {
         state = state.copyWith(
           sending: false,
           clearDraft: true,
+          clearThinkingClock: true,
+          clearActivity: true,
           phase: state.questions.isNotEmpty && !state.questionsAnswered
               ? AgentPhase.awaitingAnswer
               : AgentPhase.idle,
           mode: mode == null
               ? null
               : (mode == 'rule' ? '基础模式' : 'AI 对话'),
+          // 只有**真没连上**（hardOffline）才换成离线那一屏；自伤码那一档不亮离线卡，
+          // 但**原话照旧留**给「重试」—— 锅在我们这边，出路也得在。
+          offline: hardOffline ? true : null,
+          offlineServerUrl: hardOffline ? baseUrl : null,
+          // 原话留着：那颗「重试」点下去要重发的就是用户刚才那一句。
+          lastFailedText: transportFailed ? _lastUserText : null,
         );
+
       case TicketIssued(:final ticket, :final startedWork):
         // 票挂上界面：简报卡里会长出「就按这张票办」那颗钮（AgentBriefCard → AgentTicketFace）。
         _ticketPending = ticket.pending && !startedWork;
@@ -1017,6 +1469,8 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           sending: false,
           phase: AgentPhase.idle,
           clearDraft: true,
+          clearThinkingClock: true,
+          clearActivity: true,
         );
     }
   }
@@ -1207,6 +1661,31 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     }
   }
 
+  AgentStep? _stepById(String id) {
+    for (final s in state.steps) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  /// 结果行（副标题）= **拿到了什么**，不许复读标题。
+  ///
+  /// 引擎那条副标题是 `'${activityLabel}，有结果了' / '…，没走通'` 拼出来的
+  /// （`engine/agent_runner.dart` 的 AgentToolFinished），于是同一张卡上并排念着
+  /// 「我翻出这套做法」+「我翻出这套做法，有结果了」+ 状态字「办好了」—— 三句话同义重复，
+  /// 一句都没讲"办的是哪件事、办出了什么"（§四 第 2 条：「有结果了」整类作废）。
+  /// 这里只把**纯复读**的那几种收掉；真带了信息的摘要（拿到几条、缺什么）原样留下。
+  String? _agentResultDetail(String? summary, String label) {
+    final raw = (summary ?? '').trim();
+    if (raw.isEmpty) return null;
+    final s = agentHuman(raw);
+    if (s == label) return null;
+    for (final tail in const <String>['，有结果了', '，没走通', '，办完了', '，办好了']) {
+      if (s == '$label$tail') return null;
+    }
+    return s;
+  }
+
   void _push(AgentEntryRole role, String text) {
     final t = text.trim();
     if (t.isEmpty) return;
@@ -1218,12 +1697,21 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     );
   }
 
-  void _fail(String msg) {
+  void _fail(String msg, {String? keepText}) {
+    // 失败态**必须把草稿收掉**：流式说到一半失败时，屏幕上留下的那半截会被读成"这就是答复"。
+    // 收掉不是掩饰 —— 同一时刻 error 行与 notice 会照实说"说到一半断了"，那是更准的说法。
+    final keep = (keepText ?? '').trim();
     state = state.copyWith(
       error: msg,
       sending: false,
       confirming: false,
       phase: AgentPhase.idle,
+      clearDraft: true,
+      clearThinkingClock: true,
+      clearActivity: true,
+      // 这句原话留着 —— 「重试」点下去要重发的就是它，不是让用户重新打一遍。
+      lastFailedText: keep.isEmpty ? null : keep,
+      clearLastFailedText: keep.isEmpty,
     );
   }
 }
@@ -1256,11 +1744,52 @@ final agentTicketGatewayProvider = Provider<AgentTicketGateway?>((ref) {
 });
 final agentUiProvider =
     StateNotifierProvider<AgentUiController, AgentUiState>((ref) {
-  return AgentUiController(
+  // 连通判据与地址：智能体页原本**根本不读**这两样（离线整改 §一.7）。
+  // 判据与顶部那条红横幅同源（root_shell：`netOnline && connectivityProvider`），
+  // 两处各判一次就会一个说连不上、另一个照常演"办好了"。
+  //
+  // 用 `ref.read` 而不是 `ref.watch`：控制器**不该**因为网络抖一下就整份重建
+  // （那会把用户已经打出来的聊天流清空）。这颗判据是"每次现取"的，
+  // 于是恢复在线之后，那颗「重试」当场就能把原话发出去。
+  // 地址读不到（配置那层没接线 / 测试容器）就交空串：离线卡会说「地址还没设」。
+  // 这里刻意**不猜**一个地址念给用户 —— 排障时念错地址比念不出地址更坏。
+  String serverUrl;
+  try {
+    serverUrl = ref.read(configProvider).baseUrl;
+  } catch (_) {
+    serverUrl = '';
+  }
+  // 冷启动的远程配置**几秒后才落地**（`SessionNotifier.bootstrap()` 里那条 unawaited 的
+  // refresh()）。这里以前是 `ref.watch(remoteConfigProvider)` —— 于是配置一落地，
+  // Riverpod 把**整个控制器**重建一份，`send()` 刚推上屏的用户气泡连同整片聊天流
+  // 一起回到 `const AgentUiState()`：真机小米13 两轮现场都是「第一次发送后整屏回空态、
+  // 第二次一切正常」（第二次时配置早已到位，没人再重建控制器）。
+  // 判据同 `isOnline` 那条：**控制器不该因为远端回来一份数据就整份重建**。
+  // 风格目录按 `ref.read` 起步，晚到的那份用 `ref.listen` **就地换**，聊天流一个字节不动。
+  final controller = AgentUiController(
     session: ref.watch(agentSessionProvider),
     tickets: ref.watch(agentTicketGatewayProvider),
+    // TEMPORARY-BUGGY-BUILD-FOR-REPRO（2026-11-29 真机复现用，验完立即还原成 FIXED 版）：
     styleCatalog: styleCatalogOfConfig(ref.watch(remoteConfigProvider)),
+    isOnline: () {
+      try {
+        return ref.read(sessionProvider).netOnline &&
+            ref.read(connectivityProvider);
+      } catch (_) {
+        // 判据本身没接线（测试容器 / 灰度没装配）：按在线放行，让真请求去撞，
+        // 由失败分支说实话 —— 凭空说"连不上"是另一种撒谎。
+        return true;
+      }
+    },
+    baseUrl: serverUrl,
   );
+  // `ref.listen` 不触发本 provider 重算：只把晚到的风格目录换进控制器手里。
+  // 目录只影响出票时的风格词校验（不是屏上呈现），晚几秒到位没有后果；
+  // 拿整片聊天流去换一份目录，才是事故本体。
+  ref.listen(remoteConfigProvider, (_, next) {
+    controller.updateStyleCatalog(styleCatalogOfConfig(next));
+  });
+  return controller;
 });
 
 

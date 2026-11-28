@@ -108,6 +108,50 @@ final class AgentAssistantText extends AgentEvent {
   final String text;
 }
 
+/// 模型的正文**增量**（真流式，2026-11-28）。
+///
+/// 与 [AgentAssistantText] 的分工是**两条腿**，不是二选一：
+///  · 本事件 = "又多了这些字"，UI 追加渲染，让用户看见字在长出来（而不是一转到底再"啪"地甩一段）；
+///  · [AgentAssistantText] = "这一轮正文定稿了，全文在此"，UI 用它**覆盖**草稿收尾。
+/// 早先只有后者，于是模型说满之前屏幕上永远是静止的三个点 —— 老板的原话是
+/// 「一没有执行中的反馈跟卡死了一样，二为什么不做流式输出」。
+///
+/// ⚠️ 三条纪律：
+///  1. 只带**正文**。思考的增量绝不进这里（方案附录 A：`reasoning` 永不作为回复上屏），
+///     要留痕请等收尾那条 [AgentReasoningRecorded]；
+///  2. 它是**过程**，不是事实来源。分片可能因网络抖动少一帧，所以定稿一律以
+///     [AgentAssistantText] 的全文为准（UI 侧对应 `AssistantTextFinal` 的"覆盖"语义）；
+///  3. 工具调用**不经这条路**：工具是收尾一次性带回的整份，"这一轮有没有调工具"
+///     永远看 [AgentToolStarted] / 引擎的 toolCalls，不允许因为走了流式就当没有。
+final class AgentAssistantDelta extends AgentEvent {
+  const AgentAssistantDelta({
+    required this.step,
+    required this.turnIndex,
+    required this.text,
+    this.first = false,
+    this.elapsedMs = 0,
+  }) : super(userLabel: '', ignorable: false);
+
+  @override
+  String get kind => 'assistant/delta';
+
+  /// 属于本回合的第几个模型步（与 [AgentAssistantText.step] 同一口径）。
+  final int step;
+
+  /// 属于第几个用户回合 —— UI 靠它把分片挂对气泡，防"上一回合的尾巴接在下一回合头上"。
+  final int turnIndex;
+
+  /// **本次新增**的那段文字（不是全文）。全文在收尾那条 [AgentAssistantText] 里。
+  final String text;
+
+  /// 本步的第一个分片 = true。UI 用它把"助手在想"的计时条收掉、开始长字。
+  final bool first;
+
+  /// 从发出请求到这一帧到达的毫秒数 —— 给"第一个字用了多久"这类进行中读数用，
+  /// 不许拿它去显示任何与用量有关的东西。
+  final int elapsedMs;
+}
+
 /// 一次能力调用开始。`toolName` 只供日志，上屏用 [AgentEvent.userLabel]。
 final class AgentToolStarted extends AgentEvent {
   const AgentToolStarted({
@@ -244,6 +288,7 @@ final class AgentTurnFinished extends AgentEvent {
     required this.stopReason,
     required this.steps,
     required this.text,
+    this.errorCode,
   }) : super(userLabel: '');
 
   @override
@@ -252,4 +297,11 @@ final class AgentTurnFinished extends AgentEvent {
   final AgentStopReason stopReason;
   final int steps;
   final String text;
+
+  /// 传输收口时携带 [AgentTransportException.code]（其余收口为 null）。
+  ///
+  /// 为什么要把码带到这一层：界面必须分得清「真没连上」与「连上了、200 也拿到了、
+  /// 是我们没接住」（后者见 `agent_offline_copy.dart` 的 [kAgentSelfInflictedCodes]）——
+  /// 拿一句人话当判据没法分，拿码才能分，而且不许拿码字符串现编一堆 if。
+  final String? errorCode;
 }

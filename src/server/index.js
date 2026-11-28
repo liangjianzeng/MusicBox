@@ -275,6 +275,24 @@ function main() {
         + ' 局域网内任意主机都能打到本服务，上线前请改绑 127.0.0.1 或置于反向代理之后');
     }
   });
+  // 模型节点探针必须自己转起来。model_nodes.status 只有被探过才是 healthy，种子节点是
+  // unknown；而 GET /v1/agent/status 要回答"现在能不能真干活"就依赖它 —— 探针不转，
+  // 这个端点永远 unverified，端侧只能拿"没探过"糊着（2026-11-28 真机整改查到）。
+  // MB_NODE_PROBE_INTERVAL_MS=0 可关（单测/离线环境用）。
+  const probeMs = Number(process.env.MB_NODE_PROBE_INTERVAL_MS || 60000);
+  if (probeMs > 0) {
+    const M = require('./core/modelnodes.js');
+    const probeTick = async () => {
+      try {
+        await M.probeAll();
+      } catch (e) {
+        console.error(new Date().toISOString(), '[probe] 模型节点探针失败',
+          U.sanitizeEngineName(String((e && e.message) || e)).slice(0, 160));
+      }
+    };
+    setTimeout(probeTick, 5000).unref(); // 起来 5 秒后先探一次，别让首个用户等到整点
+    setInterval(probeTick, probeMs).unref();
+  }
   process.on('uncaughtException', (e) => console.error(new Date().toISOString(), 'FATAL', U.sanitizeEngineNames(e && e.message || String(e))));
   // 抢救 P1（此前无优雅退出）：SIGTERM/SIGINT 停止接新连接后退出；long-poll 会挂住连接，故加 500ms 强制兜底。
   let shuttingDown = false;

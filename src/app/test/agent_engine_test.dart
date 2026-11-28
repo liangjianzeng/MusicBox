@@ -191,7 +191,12 @@ void main() {
       );
       final r = await runner.run(sessionId: 's', userText: '在吗');
       expect(r.stopReason, AgentStopReason.transport);
-      expect(r.text, contains('没连上'));
+      // 2026-11-28：传输层**已经给了原因**（'连不上服务'），端侧就只念这一句，
+      // 不再盖一句自己猜的「我没连上后台」—— 两条通路各说一次话 = 用户读到两句互相打脸的话。
+      expect(r.text, contains('连不上服务'));
+      expect(r.text, isNot(contains('我没连上后台')), reason: '有真因时不许再叠端侧猜的那句');
+      expect(r.newMessages.where((m) => m.role == AgentRole.assistant).length, lessThanOrEqualTo(1),
+          reason: '失败那一轮不许往历史里塞编出来的答复');
     });
   });
 
@@ -1344,7 +1349,10 @@ void main() {
       final runner = AgentRunner(transport: t, registry: oneTool());
       final r = await runner.run(sessionId: 's', userText: '来一首');
       expect(r.stopReason, AgentStopReason.transport);
-      expect(r.text, contains('没就绪'));
+      // 服务端这句话（AGENT_FAIL.node_missing）就是答案本身：原样上屏，端侧不另起一句。
+      expect(r.text, contains('暂未就绪'));
+      expect(r.text, contains('输入已保留'));
+      expect(r.text, isNot(contains('我没连上后台')), reason: '服务端说过原因，端侧不许再猜成断网');
       expect(r.text, isNotEmpty, reason: '空答案会让端侧以为模型真的没话说');
     });
 

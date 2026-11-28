@@ -42,6 +42,7 @@ class AgentRunResult {
     this.trippedTools = const [],
     this.budget,
     this.transportError,
+    this.transportCode,
     this.sessionId,
     this.warnings = const [],
   });
@@ -71,6 +72,12 @@ class AgentRunResult {
 
   /// 传输失败时的可读原因。
   final String? transportError;
+
+  /// 传输失败时 `AgentTransportException.code`（其余为 null）。
+  ///
+  /// 与 [transportError] 成对：那句人话是给用户念的，这个码是给接线层**分档**用的
+  /// （自伤码不点亮离线卡 —— 判据见 `agent_offline_copy.dart` 的 [kAgentSelfInflictedCodes]）。
+  final String? transportCode;
 
   /// 本回合正常问完（正文给了用户）或被澄清题就地收口 —— 两种都算办成了。
   ///
@@ -137,6 +144,54 @@ class AgentRunner {
 
   void _emit(AgentEvent e) => _onEvent?.call(e);
 
+  // ── 真流式（2026-11-28）：模型一边说，界面一边长字 ──────────────────────────
+  /// 本步"发出请求"的时刻 —— 界面用它把「从发出到第一个字」那段最难熬的空白
+  /// 变成**看得见的等待**，而不是三个静止的点（老板原话：一没有执行中的反馈跟卡死了一样）。
+  DateTime? _stepAskedAt;
+  DateTime? _firstDeltaAt;
+  final StringBuffer _streamed = StringBuffer();
+
+  /// 本步已经流出去的字数（诊断与"说到一半 ≠ 说完"的判据）。
+  int _streamedChars = 0;
+
+  /// 向模型要一次回答：**能流式就流式，不能就整段**，两条路返回同一个形状。
+  ///
+  /// 为什么两条路必须同形：后续的 token 闸门 / 工具分派 / 空回复兜底全都只看
+  /// [AgentLlmReply] 那一份形状。让流式另开一套状态，就是"流式那半边偷偷绕过了护栏"的开始。
+  ///
+  ///  · 流式：每来一帧正文发一枚 [AgentAssistantDelta]（界面逐字渲染），
+  ///    **收尾仍由既有的 [AgentAssistantText] 带全文定稿** —— 增量与定稿两条腿都在，
+  ///    尾巴上那半个星号也靠这次定稿被 markdown 重排掉；
+  ///  · 整段：不发明中间态，与今天的行为一字不差（向后兼容的根）。
+  ///
+  /// ⚠️ 工具调用**不经这条路**：正文是增量、工具调用是整份（服务端在收尾帧一次带回），
+  ///    所以"这一轮到底有没有工具调用"永远以 [AgentLlmReply.toolCalls] 为准，不会因为流式而丢。
+  Future<AgentLlmReply> _askModel(AgentLlmRequest request, int step, int turnIndex) async {
+    final t = _transport;
+    final canStream = _config.streamingEnabled && t is AgentStreamingCapable;
+    _stepAskedAt = DateTime.now();
+    _firstDeltaAt = null;
+    _streamedChars = 0;
+    _streamed.clear();
+    if (!canStream) return t.complete(request);
+    final askedAt = _stepAskedAt!;
+    return (t as AgentStreamingCapable).completeStream(request, (d) {
+      if (d.isEmpty) return;
+      final first = _firstDeltaAt == null;
+      final at = DateTime.now();
+      _firstDeltaAt ??= at;
+      _streamedChars += d.length;
+      _streamed.write(d);
+      _emit(AgentAssistantDelta(
+        step: step,
+        turnIndex: turnIndex,
+        text: d,
+        first: first,
+        elapsedMs: at.difference(askedAt).inMilliseconds,
+      ));
+    });
+  }
+
   /// 跑一个用户回合。撞预算护栏**抛出** [AgentBudgetExceededException]。
   Future<AgentRunResult> run({
     /// 服务端返回过的会话 id；首次可为 null —— 服务端会创建并回传，后续步骤自动带上。
@@ -171,6 +226,7 @@ class AgentRunner {
       required String text,
       required AgentStopReason reason,
       String? error,
+      String? code,
       AgentBudgetExceededException? budgetError,
     }) =>
         AgentRunResult(
@@ -184,6 +240,7 @@ class AgentRunner {
           trippedTools: breaker.tripped,
           budget: budgetError,
           transportError: error,
+          transportCode: code,
           sessionId: currentSessionId,
           warnings: List.unmodifiable(runWarnings),
         );
@@ -246,11 +303,13 @@ class AgentRunner {
         toolChoice: 'auto',
         maxTokens: cfg.maxTokensPerStep,
         thinkingEnabled: cfg.thinkingEnabled,
+        // 只在传输层真的接上了流式出口时才生效；没接上自动退回整段（见 RemoteAgentTransport）。
+        streaming: cfg.streamingEnabled,
       );
 
       AgentLlmReply reply;
       try {
-        reply = await _transport.complete(request);
+        reply = await _askModel(request, step, turn);
       } on AgentBudgetExceededException {
         rethrow;
       } catch (e) {
@@ -297,16 +356,26 @@ class AgentRunner {
           ));
           continue;
         }
-        final why = te.message;
+        final why = te.message.trim();
         _emit(AgentTurnFinished(
-            stopReason: AgentStopReason.transport, steps: step, text: ''));
-        final prefix = te.serviceUnavailable
-            ? '理解服务这会儿没就绪，你的话我留着了 —— 稍等一下再发一次就行。'
-            : '我没连上后台，这次没能答上来。';
+            stopReason: AgentStopReason.transport,
+            steps: step,
+            text: '',
+            errorCode: te.code));
+        // **服务端自己给过原因，端侧就不许再猜**（2026-11-28，与 offline-honesty 的实测撞出来的）：
+        // 以前这里无条件盖一句「我没连上后台」，而内容被拦 / 上游自断 / 成本护栏这些真因
+        // 各有一句实话 —— 盖上去就等于把"内容被安全要求拦下"念成"断网"，用户顺着错方向查半天。
+        // 只有服务端一个字都没说（纯网络断开）时，才由端侧补那句我们能负责的话。
+        final prefix = why.isEmpty
+            ? (te.serviceUnavailable
+                ? '理解服务这会儿没就绪，你的话我留着了 —— 稍等一下再发一次就行。'
+                : '我没连上后台，这次没能答上来。')
+            : '';
         return mk(
             text: '$prefix$why',
             reason: AgentStopReason.transport,
-            error: why);
+            error: why.isEmpty ? null : why,
+            code: te.code);
       }
       // 服务端可能新建了会话：带回来，后续步骤与下一回合都复用它
       if (reply.sessionId != null && reply.sessionId!.isNotEmpty) {
@@ -327,7 +396,16 @@ class AgentRunner {
       _enforce(budget, partial: partialText);
 
       if (!reply.wantsTools) {
-        final text = reply.content.trim();
+        var text = reply.content.trim();
+        if (text.isEmpty && _streamedChars > 0) {
+          // 收尾帧没带全文、也没带工具调用，但这一轮**已经流给用户看过** _streamedChars 个字。
+          // 此刻念"这次我没能给出可用的答复"是假的（屏幕上明明有字），把那些字抹掉也是假的。
+          // 用户看见过的那些字就是这一轮的答复 —— 以它收口，并如实留一条警告。
+          text = _streamed.toString().trim();
+          if (text.isNotEmpty) {
+            runWarnings.add('这一轮的收尾没带回全文，这里用的是已经说出来的那些字');
+          }
+        }
         if (text.isEmpty) {
           // 诚实收口：宁可说「没能给出答复」，也**绝不**拿 reasoning 冒充回复。
           const fallback = '这次我没能给出可用的答复。'

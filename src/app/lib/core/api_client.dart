@@ -65,7 +65,20 @@ class ApiClient {
   void Function()? onNetworkError;
   void Function()? onCallSuccess;
 
-  /// 与 [_toApiException] 同一口径：哪些算"根本没连上"
+  /// **拉红条的判据**：只有"根本没建立起连接"才算连不上。
+  ///
+  /// 为什么不能把 receiveTimeout/sendTimeout 也算进来（真机实录 2026-11-28）：
+  /// 智能体一轮模型回合开了思考要 47–48 秒，客户端 30 秒receiveTimeout 到点 →
+  /// 被当成"连不上服务器" → 顶部横幅亮起 + 界面切进"可用本地"降级 → 降级模式此后
+  /// **一个网络请求都不发**，`markOnline` 再也不会被触发，横幅就永久挂着。
+  /// 于是"模型慢"这一个原因，长出了"离线"+"降级里演假成功"两张假脸，用户看到的是
+  /// 服务器没了。慢就是慢：慢该显示慢（进行中/超时），不是谎报断网。
+  static bool isConnectionDown(DioException e) =>
+      e.type == DioExceptionType.connectionTimeout ||
+      e.type == DioExceptionType.connectionError;
+
+  /// 与 [_toApiException] 同一口径：哪些算"根本没连上"（给用户看的措辞用这个，
+  /// 别拿它去决定横幅 —— 横幅用 [isConnectionDown]）
   static bool isUnreachable(DioException e) =>
       e.type == DioExceptionType.connectionTimeout ||
       e.type == DioExceptionType.receiveTimeout ||
@@ -101,7 +114,9 @@ class ApiClient {
         i.next(o);
       },
       onError: (e, i) async {
-        if (isUnreachable(e)) onNetworkError?.call(); // 连不上 → 让横幅该出来就出来
+        // 只有连接层面失败才拉横幅；慢（receiveTimeout/sendTimeout）不是断网，
+        // 谎报断网会把界面推进"可用本地"降级，之后再也翻不回来（见 isConnectionDown 注释）。
+        if (isConnectionDown(e)) onNetworkError?.call(); // 真连不上 → 让横幅该出来就出来
         final opts = e.requestOptions;
         final isAuthPath = opts.path.contains('/auth/');
         if (e.response?.statusCode == 401 &&

@@ -76,6 +76,7 @@ class AgentEngineConfig {
     this.proposalsEnabled = true,
     this.memoryEnabled = true,
     this.thinkingEnabled = false,
+    this.streamingEnabled = true,
     this.costModel = const AgentCostModel(),
     this.systemNotes = const [],
   })  : assert(maxStepsPerTurn >= 1),
@@ -150,6 +151,13 @@ class AgentEngineConfig {
   /// 每步请求是否允许模型思考。默认关：聊天要的是快（实测开思考一发 47–48s，关约 30s），
   /// 且思考与正文共享 max_tokens 预算，开了思考反而挤掉给用户看的那句话。
   final bool thinkingEnabled;
+
+  /// 是否走**真流式**（传输层支持时逐字上屏）。默认开。
+  ///
+  /// 关它的唯一正当理由是测试与诊断：整段通路仍然是**一等公民**（服务端不带 `stream`
+  /// 时行为一字不变），所以关掉它不是一条降级通道，只是换一条同样能到终点的路。
+  /// 宿主没给流式出口时，这个开关为 true 也只是自动退回整段 —— 不会出现"半个字都不给"。
+  final bool streamingEnabled;
 
   final AgentCostModel costModel;
 
@@ -322,8 +330,9 @@ RemoteAgentTransport buildAgentTransport({
   required AgentHttpPost post,
   String path = '/v1/agent/llm',
   Duration timeout = const Duration(seconds: 60),
+  AgentHttpStreamPost? streamPost,
 }) =>
-    RemoteAgentTransport(post: post, path: path, timeout: timeout);
+    RemoteAgentTransport(post: post, path: path, timeout: timeout, streamPost: streamPost);
 
 /// 装配一个引擎。
 ///

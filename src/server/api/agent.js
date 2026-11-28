@@ -17,6 +17,7 @@ const P = require('../prompts/intent');
 const skills = require('../core/agentskills');
 const websearch = require('../core/websearch');
 const lex = require('../rules/mv_lexicon');
+const truth = require('../core/agent_truth');
 const config = require('../config');
 const intentApi = require('./intent');
 
@@ -28,6 +29,81 @@ const MAX_MESSAGES = 64;
 const MAX_MSG_CHARS = 8000;
 const MAX_TOOLS = 32;
 const ROLES = ['system', 'user', 'assistant', 'tool'];
+
+// ——————————————————————————————————————————————————————————————————————————
+// 「这一轮没办成」时替智能体说的那句实话（2026-11-28 离线降级整改）
+//
+// 三条规矩，每条都对着真机上那次拍桌子：
+//  ① **不许把故障说成用户没说清楚**。端侧原来那句「这次我没能给出可用的答复。你把要求再说
+//     具体一点，我重新来一次。」是**我们**没从模型那边拿到东西，却把人支使去重写需求 ——
+//     现在这一类在 `core/agent_truth` 里就被判成 no_result，由这里说清是谁的锅。
+//  ② **必须留一颗还能点的钮**：每句都点名「重试」，端侧那颗钮由 `agent_bootstrap` / 输入区渲染。
+//     收口之后屏幕上什么都不剩、用户只能杀 App 重进，那才是真的"跟卡死了一样"。
+//  ③ 这些字符串会被端侧**原样贴进气泡**，所以「智能体一个字都不提钱」这条红线（v5.9.8）
+//     连这里一起扫：`scripts/verify_agent_ui.mjs` 扫的就是本文件的字符串字面量。
+//     也正因为如此，文案刻意留在 agent.js，不搬进 core —— 搬走等于给红线开后门。
+// ——————————————————————————————————————————————————————————————————————————
+const AGENT_FAIL = {
+  node_missing: '理解服务这会儿没起来，我这边一个字都出不来。你的话我留着了 —— 点「重试」我再要一次；想马上做歌，回「创建」那一页照样能用。',
+  tools_unsupported: '这台机器上的理解服务接不住我这一步要用的问法，这一轮我没拿到结果。点「重试」我再要一次，或先回「创建」那一页照常做歌。',
+  upstream_error: '理解服务这一轮自己断了，我们这边没拿到可用的答复。不是你没说清楚 —— 点「重试」，我再要一次。',
+  content_filtered: '这一轮的内容被我们这边的内容安全要求拦下了，我没拿到能给你的答复。换个说法再点「重试」，或先回「创建」那一页照常做歌。',
+  truncated_empty: '这一轮话说到一半就被掐断了，我们这边一个字都没剩下，等于没给你答复。点「重试」，我再要一次。',
+  empty_reply: '我们这边没拿到可用的答复 —— 是我们没问出东西来，不是你没说清楚。点「重试」，我再要一次。',
+};
+
+function noResultError(reason) {
+  const http = truth.outcomeHttp(reason);
+  return new U.ApiError(http.code, AGENT_FAIL[reason] || AGENT_FAIL.empty_reply, http.status);
+}
+
+// 流式通路只能把失败写成一枚 `{"t":"error"}` 帧（响应头 200 早就发出去了），所以同一句实话
+// 要有第二个出口。刻意与 noResultError 共用 AGENT_FAIL：两条路各写一份文案，迟早一句话两个版本。
+function noResultFrame(reason) {
+  const http = truth.outcomeHttp(reason);
+  return { code: http.code, message: AGENT_FAIL[reason] || AGENT_FAIL.empty_reply };
+}
+
+// 上游那一跳抛异常（连不上 / 超时 / 被掐）时的**唯一**出口。
+//
+// 为什么要有它：`chatToolCall` 里的 fetch 一抛（手机侧断网、DGX 掉线、代理超时都是这一类），
+// 异常一路穿到路由层被兜成 `500 INTERNAL` + 英文原文（`connect ECONNREFUSED 127.0.0.1:9`），
+// 而端侧 `_serverMessage` 会把服务端给的 message **原样**贴进气泡 —— 用户屏幕上就是一句英文，
+// 既不知道是谁的锅，也没有一颗能点的钮（老板那句「跟卡死了一样」有一半是它）。
+// 上游原文只进日志，不进用户眼睛。
+//
+// 刻意**不记账**：账只由 `settleLlmUsage` 一处落（两条通路共用一个落点），这里再记就是双份读数。
+function upstreamFrame(err) {
+  const bad = truth.classifyUpstreamError(err);
+  return {
+    code: truth.outcomeHttp(bad.reason).code,
+    message: AGENT_FAIL[bad.reason] || AGENT_FAIL.empty_reply,
+    reason: bad.reason,
+    timed_out: !!bad.timedOut,
+    upstream_code: bad.upstream_code,
+    upstream_message: bad.upstream_message,
+  };
+}
+
+// 整段通路的"上游一跳 + 实话化"包装（给 llmProxy 用；流式那条用它自己的 catch + upstreamFrame）。
+// 与 `P.chatToolCall` 的差别只有一个：异常不许裸穿出去。
+async function askUpstream(p) {
+  try {
+    return await P.chatToolCall(p.messages, p.tools || [], {
+      maxTokens: p.maxTokens,
+      thinking: p.thinking,
+      timeoutMs: p.thinking ? undefined : NO_THINKING_TIMEOUT_MS,
+    });
+  } catch (e) {
+    const f = upstreamFrame(e);
+    store.log('agent.llm.upstream_error', {
+      user_id: p.user && p.user.id, session_id: p.session && p.session.id,
+      turn_index: p.turnIndex == null ? null : p.turnIndex,
+      reason: f.reason, timed_out: f.timed_out, code: f.upstream_code, message: f.upstream_message,
+    });
+    throw new U.ApiError(f.code, f.message, truth.outcomeHttp(f.reason).status);
+  }
+}
 
 function requireAgent(ctx) {
   const user = auth.userFromRequest(ctx);
@@ -98,7 +174,40 @@ function validTools(tools) {
 }
 
 // POST /v1/agent/llm —— 唯一的端侧模型入口（契约 v5.5.3）
+//
+// 两条通路，同一个入口，同一套闸门与同一本账：
+//  · 整段（今天的行为，**请求不带 stream 时一字不变**）：等上游生成完整体再回 JSON；
+//  · 流式（`stream:true`）：`text/event-stream` 分片下发，边收边转发，收尾补一枚 done。
+// 分片协议（服务端→App，每帧一行 `data: {json}`）：
+//   {"t":"session","session_id"}                      —— 先发，让端侧尽早把会话认下来
+//   {"t":"delta","text"}                              —— 正文增量（只有正文；reasoning 不进流）
+//   {"t":"done","session_id","message":{content,reasoning,tool_calls?},"finish_reason","usage"}
+//   {"t":"error","code","message"}                    —— 失败照实说，绝不演成空正文
 async function llmProxy(ctx) {
+  const p = await prepareLlmTurn(ctx);
+  if (p.stream) return streamLlmTurn(ctx, p);
+
+  const got = await askUpstream(p); // 上游一跳 + 实话化（异常不许裸穿成英文 500）
+  if (!got) {
+    // 上游整轮没接住（老写法把它翻成「当前模型不支持工具调用」= 把我们的请求形状问题说成模型能力问题）
+    throw noResultError('tools_unsupported');
+  }
+  settleLlmUsage(p, got); // 先记账再判可用性：这轮的 token 真的花了，报错也不能把读数丢掉（与今天同口径）
+  assertUsableReply(got, p);
+  const msg = { content: got.content, reasoning: got.reasoning, tool_calls: got.toolCalls.length ? got.toolCalls : undefined };
+  // 刻意不回传 model/endpoint/engine（v5.5.3）：客户端不该知道也不需要知道用的是哪个引擎
+  return { status: 200, body: { session_id: p.session.id, choices: [{ message: msg, finish_reason: got.finishReason }], usage: got.usage || null } };
+}
+
+// 关思考这一路的超时。今天写死 30s 的坑在于它对**开思考**的轮次也生效（一发 47–48s 必然被掐，
+// 日志里那一串 ERROR INTERNAL This operation was aborted 就是这么来的：一整轮什么也没说）。
+// 现在只有"关思考"才走 30s；显式开思考回落到 config.llmTimeoutMs（60s）。
+const NO_THINKING_TIMEOUT_MS = 30000;
+
+// 回合前的全部闸门：鉴权 / 入参 / 会话 / 节点就绪 / 单回合预估 / 熔断。
+// 抽成函数只为让流式与整段**共用同一道闸**，任何一条在两条路上少查一遍都是漏洞。
+// 顺序刻意与今天一字不差（先拦预估再发请求：回完再拦，token 已经花了）。
+async function prepareLlmTurn(ctx) {
   const user = requireAgent(ctx);
   const b = ctx.body || {};
   const { out: messages, chars } = validMessages(b.messages);
@@ -115,8 +224,13 @@ async function llmProxy(ctx) {
 
   const node = M.resolveNode('llm');
   if (!node || !node.endpoint || node.status === 'unreachable') {
-    // 如实说"理解服务没就绪"，不返回空答案：空答案会让端侧智能体以为模型真的没话说
-    throw new U.ApiError('SERVICE_UNAVAILABLE', '理解服务暂未就绪，稍后再试。你的输入已保留，可以直接重发。', 503);
+    // 如实说"理解服务没就绪"，不返回空答案：空答案会让端侧智能体以为模型真的没话说，
+    // 于是端侧挂着上一步的绿卡、底下再冒一句客套话 —— 离线了还装作在干活（2026-11-28 真机）。
+    store.log('agent.llm.unavailable', {
+      user_id: user.id, session_id: session.id, turn_index: b.turn_index == null ? null : b.turn_index,
+      reason: node && node.endpoint ? 'unreachable' : 'not_configured',
+    });
+    throw noResultError('node_missing');
   }
 
   // 先按入参预估拦一道：字符数/4 粗估 prompt，加请求上限作 completion 上界。
@@ -133,28 +247,163 @@ async function llmProxy(ctx) {
     throw new U.ApiError('SESSION_BROKEN', '本次智能体的累计 token 已超过软预算上限，为守住用量我已暂停这个会话。这是护栏不是故障，新开一对话也不会绕过去；请稍后再试，或让运营放宽智能体的用量上限。', 409);
   }
 
-  // 思考开关（2026-11-28）：这是聊天，一发思考实测 47–48 秒，用户等不起。而这里原来把超时
-  // 【写死成 30s】—— 于是「会思考的模型 + 30s 超时」必然被掐（日志里那一串 ERROR INTERNAL
-  // This operation was aborted 就是这么来的：一整轮什么也没说）。客户端显式说不要思考才给 30s；
-  // 要思考就不传，让它回落到 config.llmTimeoutMs（60s），别拿写死的 30s 判它死刑。
-  const thinking = b.thinking === undefined ? undefined : !!b.thinking;
-  const got = await P.chatToolCall(messages, tools || [], {
-    maxTokens,
-    thinking,
-    timeoutMs: thinking === false ? 30000 : undefined,
+  // 思考开关（2026-11-28 **反转默认**）：缺省 = 关思考。
+  // 老写法 `b.thinking === undefined ? undefined : !!b.thinking` 把"老包不传"变成了"上游默认开思考"，
+  // 而默认行为本身就是坏的：`agent_usage` 里连排 completion 1024 / reasoning 1024 —— reasoning 与
+  // content 共享 max_tokens，思考把预算吃光，**正文是空的**（300 token 实测：reasoning 468 字、content 0 字），
+  // 端侧只能顶出「这次我没能给出可用的答复」；开思考单发 47–48 秒，就是"跟卡死了一样"。
+  // 老包不用重装就能被服务端兜住，这是这条改动的全部意义。
+  const thinking = b.thinking === true;
+  return {
+    user, session, messages, tools, maxTokens, thinking,
+    turnIndex: b.turn_index,
+    stream: b.stream === true,
+    messageCount: messages.length,
+  };
+}
+
+// 上游"什么都没回"不许当成成功（2026-11-28 真机那条假客套的根）。
+// 判据不在这里写：统一走 `core/agent_truth.classifyLlmOutcome`（纯函数、可单测），这里只负责
+// 把它换成一句实话 + 对应的 HTTP 码。两条通路（整段 / 流式）**共用这一个判据** ——
+// 一条路判、一条路不判，等于给"演成成功"留了个后门。
+// ⚠️ 工具调用轮 content 本来就是空、靠 tool_calls 活着；那条在判定层里返回 null，不会被误杀。
+function assertUsableReply(got) {
+  const bad = truth.classifyLlmOutcome(got, {});
+  if (!bad) return;
+  store.log('agent.llm.no_result', {
+    reason: bad.reason, thinking_only: !!bad.thinkingOnly,
+    finish_reason: (got && got.finishReason) || null,
   });
-  if (!got) {
-    throw new U.ApiError('SERVICE_UNAVAILABLE', '当前模型不支持工具调用，智能体模式暂时不可用；可切回标准创作流程继续。', 503);
-  }
-  recordUsage(user, session.id, b.turn_index, got.usage);
+  throw noResultError(bad.reason);
+}
+
+// 记账与审计：两条路**共用这一个落点**，谁都不许另开一份（账本口径只有一份）。
+function settleLlmUsage(p, got) {
+  recordUsage(p.user, p.session.id, p.turnIndex, got.usage);
   store.log('agent.llm', {
-    user_id: user.id, session_id: session.id, turn_index: b.turn_index == null ? null : b.turn_index,
-    messages: messages.length, tools: tools ? tools.length : 0,
+    user_id: p.user.id, session_id: p.session.id, turn_index: p.turnIndex == null ? null : p.turnIndex,
+    messages: p.messageCount, tools: p.tools ? p.tools.length : 0,
+    stream: !!p.stream,
     prompt_tokens: (got.usage || {}).prompt_tokens || 0, completion_tokens: (got.usage || {}).completion_tokens || 0,
   });
-  const msg = { content: got.content, reasoning: got.reasoning, tool_calls: got.toolCalls.length ? got.toolCalls : undefined };
-  // 刻意不回传 model/endpoint/engine（v5.5.3）：客户端不该知道也不需要知道用的是哪个引擎
-  return { status: 200, body: { session_id: session.id, choices: [{ message: msg, finish_reason: got.finishReason }], usage: got.usage || null } };
+}
+
+// 流式通路：闸门与整段完全同一套，差别只在"边收边写"。
+// 返回**不带 status** —— 路由层见 status 非数字就不再发 JSON（响应头与分片已经由这里写完）。
+async function streamLlmTurn(ctx, p) {
+  const res = ctx.res;
+  if (!res || typeof res.write !== 'function') {
+    throw new U.ApiError('INTERNAL', '这个连接不支持流式返回，请改用整段方式重试。');
+  }
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no', // 反向代理不许攒缓冲：攒完就等于把流式退回整段，白改
+  });
+  const send = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch (e) { /* 端已断开 */ } };
+  send({ t: 'session', session_id: p.session.id });
+
+  // 端侧断开 → 立刻掐上游，别继续替一个没人看的连接烧预算
+  const ac = new AbortController();
+  const onClose = () => { try { ac.abort(); } catch (e) { /* ignore */ } };
+  res.on('close', onClose);
+  // 心跳：开思考时首字可能十几秒，中间代理会按空闲掐线（那是"像卡死"的另一种成因）
+  const beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (e) { /* 端已断开 */ } }, 10000);
+
+  let got = null;
+  let err = null;
+  try {
+    got = await P.chatToolCallStream(p.messages, p.tools, {
+      maxTokens: p.maxTokens,
+      thinking: p.thinking,
+      timeoutMs: p.thinking ? undefined : NO_THINKING_TIMEOUT_MS,
+      signal: ac.signal,
+    }, (text) => send({ t: 'delta', text }));
+    if (!got) {
+      // 上游整轮没接住：与整段通路同一句实话（noResultFrame 与 noResultError 共用 AGENT_FAIL）
+      err = noResultFrame('tools_unsupported');
+      store.log('agent.llm.no_result', { reason: 'tools_unsupported', stream: true, user_id: p.user.id, session_id: p.session.id });
+    } else {
+      settleLlmUsage(p, got); // 先记账再判可用性：token 已经花了，报错也不能把读数丢掉
+      assertUsableReply(got);
+    }
+  } catch (e) {
+    if (got) settleLlmUsage(p, got); // 已经收下来的读数照记，不因收尾失败而掉账
+    // 失败照实下发：判定层给的那句人话进流，上游英文原文只进日志。
+    // ⚠️ 判定层本身抛了也**不许**把这条流掀翻 —— 掀翻的结局是端侧只收到一个 session 帧、
+    // 连"失败了"这句话都没拿到（那比报个错更像卡死）。所以这里对判定层自身再兜一道。
+    let f = null;
+    try { f = upstreamFrame(e); } catch (e2) { f = null; }
+    const code = String((e && e.code) || (f && f.code) || 'INTERNAL');
+    const own = (e instanceof U.ApiError && e.message) ? e.message : null; // 我方自己写的中文实话
+    err = {
+      code,
+      status: (e && e.httpStatus) || null,
+      // ApiError 的 message 是**我方自己写的中文实话**（含上游状态码那句包装），优先用它；
+      // 判定层负责把 fetch 那一类英文原文（ECONNREFUSED / 超时）翻成人话 —— 英文只进日志不进眼睛。
+      message: U.sanitizeEngineNames(own || (f && f.message) || AGENT_FAIL.empty_reply),
+    };
+    store.log('agent.llm.stream_error', {
+      user_id: p.user.id, session_id: p.session.id, code,
+      reason: f && f.reason, timed_out: !!(f && f.timed_out),
+      message: String((f && f.upstream_message) || (e && e.message) || '').slice(0, 160),
+    });
+  } finally {
+    clearInterval(beat);
+    try { res.removeListener('close', onClose); } catch (e) { /* ignore */ }
+  }
+
+  if (err) send({ t: 'error', code: err.code, message: err.message, status: err.status || undefined });
+  else {
+    send({
+      t: 'done', session_id: p.session.id, finish_reason: got.finishReason,
+      message: { content: got.content, reasoning: got.reasoning, tool_calls: got.toolCalls.length ? got.toolCalls : undefined },
+      usage: got.usage || null,
+    });
+  }
+  try { res.end(); } catch (e) { /* 已断开 */ }
+  return { streamed: true };
+}
+
+// GET /v1/agent/status —— 「我这会儿到底能不能干活」的只读探针（2026-11-28 离线降级整改）。
+//
+// 为什么要它：真机那张截图顶部写着「连不上服务器 http://…:7900，当前可使用本地…」，底下却挂着
+// 两张绿卡「办好了」。红横幅是**端侧启动时游客登录探测**给的（core/state.dart 的 netOnline），
+// 它说"离线"，智能体页面却完全没读这个标志 —— 于是输入框照点、旧绿卡照留、新回合照空。
+// 这条探针给端侧一个**服务端口径**的事实位：能干什么 / 不能干什么 / 隔多久再试。
+// 只回事实、不回句子：句子归端侧（离线时它根本拿不到我这句话，服务端写句子等于写一份没人读的文案，
+// 还会和端侧那份互相打脸）。灰度未命中仍按"接口不存在"处理（与全站同一口径）。
+function agentStatus(ctx) {
+  const user = requireAgent(ctx);
+  const node = M.resolveNode('llm');
+  const hasEndpoint = !!(node && node.endpoint);
+  const st = String((node && node.status) || 'unknown').toLowerCase();
+  // 三态（见 core/agent_truth 的判读）：只有探针说过 healthy 才算"能"，
+  // 从没探过（种子节点就是 unknown）算"没依据"，绝不算成"能"——那正是这次要修的原罪。
+  const llmReady = !hasEndpoint ? false : (st === 'unreachable' ? false : (st === 'healthy' ? true : null));
+  const brief = truth.capabilityBrief({
+    llmReady,
+    reason: !hasEndpoint ? 'llm_not_configured' : (st === 'unreachable' ? 'llm_unreachable' : (st === 'healthy' ? 'ready' : 'llm_unverified')),
+    webSearchOn: AC.featureOn('agentWebSearch', user.id),
+  });
+  // 只在"没有依据说能干活"时留痕：故障要能被运营查出来，而不是只存在于用户那张截图里。
+  if (!brief.ok) {
+    store.log('agent.status.unavailable', {
+      user_id: user.id, reason: brief.reason, node_status: st,
+      probed_at: (node && node.last_probe_at) || null,
+    });
+  }
+  return {
+    status: 200,
+    body: Object.assign({
+      agent_enabled: true,
+      llm_status: st,
+      // 读数从哪来、什么时候取的 —— 端侧要能说出"这是十分钟前的探针"而不是装作实时。
+      llm_probed_at: (node && node.last_probe_at) || null,
+      source: 'model_node_probe',
+    }, brief),
+  };
 }
 
 // POST /v1/agent/tools/web_search —— 端侧唯一检索通道（契约 v5.5.4）
@@ -519,8 +768,11 @@ function agentTicketsGet(ctx) {
 module.exports = {
   requireAgent, agentSpent, AGENT_TOKEN_BASE, TOKEN_SCOPE, TURN_TOKEN_CAP,
   PROPOSAL_TOOLS, normalizeProposal, authoritativeParams, executeAgentTicket,
+  // 测试口：诚实文案表与两条失败出口必须能被钉住（verify_agent_ui 只扫得到字面量，扫不到语义）。
+  AGENT_FAIL, noResultError, noResultFrame, upstreamFrame, askUpstream, agentStatus,
   routes: [
     { m: 'POST', p: '/v1/agent/llm', h: llmProxy },
+    { m: 'GET', p: '/v1/agent/status', h: agentStatus },
     { m: 'POST', p: '/v1/agent/tools/web_search', h: webSearchTool },
     { m: 'GET', p: '/v1/agent/skills', h: skillsCatalog },
     { m: 'GET', p: '/v1/agent/skills/:name', h: skillLoad },

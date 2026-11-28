@@ -17,6 +17,8 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show Utf8Decoder;
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +29,9 @@ import 'agent_config.dart';
 import 'engine/agent_events.dart' as eng;
 import 'engine/agent_memory.dart';
 import 'engine/agent_messages.dart';
+import 'engine/agent_offline_copy.dart'
+    show agentToolIsServerBacked, kAgentSelfInflictedCodes;
+import 'engine/agent_runner.dart' show AgentRunner;
 import 'engine/agent_transport.dart';
 import 'skills/remote_skill_source.dart';
 import 'tools/ask_tools.dart';
@@ -48,16 +53,132 @@ AgentHttpPut _httpPut(ApiClient api) => (path, body) async =>
 AgentHttpDelete _httpDelete(ApiClient api) => (path) async =>
     Map<String, dynamic>.from(await api.send(() => api.http.delete(path)) as Map);
 
+/// 流式出口（2026-11-28 真流式）：把 `POST /v1/agent/llm` 的响应体按到达顺序吐成文本片。
+///
+/// 只到"给我一段段原始文本"为止，**SSE 拆帧在引擎里**（`AgentSseStream`）——
+/// 引擎不认识 Dio，也不该认识。`ResponseType.stream` + 关掉 receiveTimeout：
+/// 空闲判定交给引擎那个**逐帧**的空闲计时器，整段超时在这里会把还在正常吐字的连接掐死。
+AgentHttpStreamPost _httpStreamPost(ApiClient api) => (path, body) async {
+      final r = await api.send(() => api.http.post<ResponseBody>(
+            path,
+            data: body,
+            options: Options(
+              responseType: ResponseType.stream,
+              headers: const {'accept': 'text/event-stream'},
+              receiveTimeout: Duration.zero,
+            ),
+          ));
+      // ⚠️ **`api.send` 给回来的不是 `Response`，是已经被拆开的 `ResponseBody`**
+      // （`ApiClient.send` → `_do()` → `return r.data`）。旧写法 `r is Response ? r.data : null`
+      // 于是**恒为 null**：每一轮流式都在读出第一个字节之前抛 `STREAM_MISSING`。
+      // 真机现象正是"服务端真答了、token 账也记了，端侧把答好的话整份扔掉还报传输失败"
+      // （2026-11-28 21:01 K90：一次点击 → agent_usage 落 4 条 completion 40–93、端侧一句没进屏）。
+      // 两种形状都认，是为了哪天封装层改回返回 `Response` 时，这条路不会被同一个坑静默打断第二次。
+      final responseBody = r is ResponseBody
+          ? r
+          : (r is Response ? r.data : null);
+      final stream = responseBody is ResponseBody ? responseBody.stream : null;
+      if (stream == null) {
+        // 连接开出来了却没有正文可读：这条**必须**报错，不许回一个空流
+        // （空流在引擎那边等于"模型一个字没说"，又是一次把故障演成沉默）。
+        // 留痕带上实际拿到的类型：真机上这次故障就是"封装层返回了什么"没人知道，
+        // 只能靠猜；把这一下打出来，下次这类形状问题一行 logcat 就定性。
+        // （用 print 不用 developer.log：裸跑 APK 不挂 observatory 时后者一行都进不了 logcat。）
+        print('[MB-STREAM] STREAM_MISSING path=$path got=${r.runtimeType}');
+        throw const AgentTransportException(
+            'STREAM_MISSING', '这条路没把话送回来，再发一次就行。');
+      }
+      // **必须用流式解码器**，不许 `utf8.decode(每块, allowMalformed: true)`。
+      // 汉字 3 字节、emoji 4 字节，而 TCP 分块的边界落在哪儿由网络决定：一块在半个字中间被劈开时，
+      // 逐块 decode 会把那半个字**永久**变成 U+FFFD（实测 `你好啊` → `你��啊`），
+      // 后面再来半个字也拼不回去。`Utf8Decoder` 把半个字节序列跨块攒住，这才是对的。
+      // allowMalformed 保留：真遇到坏字节是替换继续，而不是抛异常掀翻整条流。
+      return const Utf8Decoder(allowMalformed: true).bind(stream);
+    };
+
+/// 测试接缝：把真实的流式出口暴露给回归测试（2026-11-28 P0 之后补的）。
+///
+/// 这条路以前**零覆盖**，所以"`ApiClient.send` 已经把 `Response` 拆成 `r.data`"这个坑
+/// 一路活到了老板真机上。上一个做这功能的人原话就是「真机上如果 Dio 的流式解码有坑
+/// （压缩、分块、charset），我这层测不出来」—— 现在测得出：单测直接拿真的这一个去打
+/// 一个本地 HTTP 服务，压缩、分块、半帧、心跳、charset 全在里面钉死。
+@visibleForTesting
+AgentHttpStreamPost httpStreamPostForTest(ApiClient api) => _httpStreamPost(api);
+
+/// 把 [ApiClient] 的失败换成引擎认识的 [AgentTransportException]，**带着服务端的码**。
+///
+/// 为什么非要这一层：引擎按 409 护栏 / 413 太长 / 429 忙 / 503 没就绪分码处置（各有一句实话），
+/// 而 ApiClient 抛出来的是 `ApiException` —— 以前这里不做转换，`RemoteAgentTransport` 只能把它
+/// 归成"连不上服务，请稍后再试"，于是那些分码分支**在真机上一次都没生效过**，
+/// 预算护栏被念成网络故障。转换只给 LLM 这一路用；出票/检索/偏好那几路照旧抛 ApiException
+/// （它们的失败文案走 [_serverMessage]，那条认的是 DioException）。
+AgentHttpPost _withLlmErrorMapping(AgentHttpPost inner) => (path, body) async {
+      try {
+        return await inner(path, body);
+      } on ApiException catch (e) {
+        throw AgentTransportException(e.code, e.zh, status: e.status);
+      }
+    };
+
+AgentHttpStreamPost _withLlmStreamErrorMapping(AgentHttpStreamPost inner) =>
+    (path, body) async {
+      try {
+        return await inner(path, body);
+      } on ApiException catch (e) {
+        throw AgentTransportException(e.code, e.zh, status: e.status);
+      }
+    };
+
 /// 装配一个伴创会话（灰度命中时由 `main.dart` 注入 `agentSessionProvider`）。
 ///
 /// `onAnswer` 是 P3 的答题通道（服务端 `POST /v1/intent/:id/answer`）。它不在引擎里，
 /// 也不该在 —— 澄清题是意图卡的状态，不是模型循环的状态。**未注入时会话会如实告诉用户
 /// "作答通道没接上"**，而不是把点击吞掉：静默失败比明确失败更难被发现。
+/// 只有 debug 包为 true：`assert` 在 release 编译期就被裁掉，整段落盘逻辑随之消失。
+/// 没直接用 `kDebugMode` 是为了不多 import 一次 foundation（这条依赖路上它不可见，
+/// 补一条 import 会白添一个 `unnecessary_import` 告警 —— analyze 的告警池是有人在看数的）。
+bool get _debugMode {
+  var d = false;
+  assert(d = true);
+  return d;
+}
+
+/// 把引擎的流式留痕**额外**落一份盘（只在 debug + Android 生效）。
+///
+/// 为什么要有这个：这次真机 P0 最难的地方不是 bug 本身，是**端上什么话都留不下**。
+/// 老板这两台小米都把 MIUI 的「启用日志」关着 —— 实测 `adb logcat -d -b all | grep flutter`
+/// 是 **0 行**，`print` 与 `developer.log`  alike 全部进不了 logcat。于是「客户端到底抛了什么」
+/// 只能靠人对着屏幕猜。debug 包把同一份留痕追加进应用自己的缓存目录，取值一行命令：
+/// `adb -s <目标> exec-out run-as <包名> cat cache/mb_stream.log`。
+///
+/// release 包里这一整段被编译期裁掉（`kDebugMode` 是常量），线上不落盘、不新增 IO。
+void _installStreamTraceSink() {
+  if (!_debugMode || !Platform.isAndroid) return;
+  if (_traceSinkInstalled) return;
+  _traceSinkInstalled = true;
+  try {
+    final file = File('${Directory.systemTemp.path}/mb_stream.log');
+    final outer = agentStreamTrace;
+    agentStreamTrace = (msg) {
+      outer(msg);
+      try {
+        file.writeAsStringSync(
+            '${DateTime.now().toIso8601String()} $msg\n', mode: FileMode.append);
+      } catch (_) {
+        // 落盘只是排障辅助，写失败（只读、没空间）绝不能把这一轮带崩。
+      }
+    };
+  } catch (_) {}
+}
+
+bool _traceSinkInstalled = false;
+
 AgentSession buildCocreateSession(
   ApiClient api, {
   Future<void> Function(int qIdx, int? optionIdx)? onAnswer,
   AgentEngineConfig config = const AgentEngineConfig(),
 }) {
+  _installStreamTraceSink();
   final post = _httpPost(api);
   final get = _httpGet(api);
   // **sync: true** —— 引擎事件经这里转出去，而提问卡那条是会话自己 add 的（同步）。
@@ -78,7 +199,11 @@ AgentSession buildCocreateSession(
 
   late final AgentBridgeSession bridge;
   final engine = buildAgentEngine(
-    transport: buildAgentTransport(post: post),
+    // LLM 这一路：整段出口 + 流式出口都给，失败换成带码的引擎异常（见 _withLlmErrorMapping）。
+    transport: buildAgentTransport(
+      post: _withLlmErrorMapping(post),
+      streamPost: _withLlmStreamErrorMapping(_httpStreamPost(api)),
+    ),
     config: config,
     // 技能：目录 + 正文都走服务端投递层（rank 150，改正文不必发版，§4.7 / v5.5.12）
     skillSource: RemoteSkillSource(get: get),
@@ -234,6 +359,18 @@ class AgentBridgeSession
   /// 引擎自己那条 `AgentTurnFinished` 是否已经转出去过（用来挡住重复的助手气泡）。
   bool _turnFinishedEmitted = false;
 
+  /// 本轮**是否真的跟服务器通过话**（模型回过话、或模型点名要过工具）。
+  ///
+  /// 它是步骤卡"有没有服务器背书"的依据：`load_skill` 读 APK 内置手册，内容是真返回了，
+  /// 但一个字节没出网 —— 把它算成"服务器办成了"就是真机上那排绿卡「办好了」的成因。
+  /// 每次 [send] 开头清零，**跨回合不许复用**（上一轮连上过，不代表这一轮连得上）。
+  bool _remoteReached = false;
+
+  /// 最近一次 `AgentToolFinished` 的 (callId, toolName)。
+  /// 引擎的 `AgentSkillLoaded` 不带 callId，界面那张手册卡要靠这一个才对得上号。
+  String? _lastToolCallId;
+  String? _lastToolName;
+
   /// 已发票的 ver/hash（票面按钮点下去时要带；服务端五连校验认的就是这两个值）。
   final Map<String, _TicketCreds> _creds = <String, _TicketCreds>{};
 
@@ -310,8 +447,23 @@ class AgentBridgeSession
   void _forward(eng.AgentEvent e) {
     if (_out.isClosed) return;
     if (e is eng.AgentTurnStarted) return _out.add(TurnStarted(turnId: e.turnIndex));
-    if (e is eng.AgentAssistantText) return _out.add(AssistantTextDelta(e.text));
+    // 正文两条腿（2026-11-28 真流式）：过程里逐字追加，收尾用整段**覆盖**定稿。
+    // 两者必须走不同事件，否则收尾那条会把整段话打印两遍（见 AssistantTextFinal 的成因）。
+    if (e is eng.AgentAssistantDelta) {
+      // 模型开口了 = 这一轮服务器确实回了话（正文只可能来自上游）。
+      _remoteReached = true;
+      return _out.add(AssistantTextDelta(e.text));
+    }
+    if (e is eng.AgentAssistantText) {
+      _remoteReached = true;
+      return _out.add(AssistantTextFinal(e.text));
+    }
+    // 「现在在办什么」原样搬引擎写死的那句人话（'正在整理下一步'…），界面不自己编句子。
+    if (e is eng.AgentStepStarted) return _out.add(AssistantActivity(e.userLabel));
     if (e is eng.AgentToolStarted) {
+      // 走到这一步 = 模型这一轮真的回过话了（工具是它点名要的）。这就是"本轮与服务器通过话"
+      // 的依据，步骤卡据此判有没有服务器背书（见 [_remoteReached]）。
+      _remoteReached = true;
       // 步骤文案用引擎给的人话 userLabel，绝不把 toolName 递到界面上（§11.5）。
       // `label` 也要带：真机上引擎给「我把这次要做的事列成清单了」，界面上却是一片
       // 「助手正在办一件事」—— 名字在半路被丢了，用户看不出这张卡到底在办什么。
@@ -319,8 +471,34 @@ class AgentBridgeSession
           id: e.callId, name: e.toolName, label: e.userLabel)));
     }
     if (e is eng.AgentToolFinished) {
+      // 记住这一步：紧跟其后的 `AgentSkillLoaded` 是引擎在同一次 `load_skill` 里发的，
+      // 它自己不带 callId，界面要靠这一个把"翻出哪一份做法"对到那张卡上。
+      _lastToolCallId = e.callId;
+      _lastToolName = e.toolName;
       return _out.add(ToolResultReceived(
-          toolCallId: e.callId, ok: e.ok, summary: e.userLabel, label: e.userLabel));
+        toolCallId: e.callId,
+        ok: e.ok,
+        summary: e.userLabel,
+        label: e.userLabel,
+        // —— 2026-11-28 离线诚实化：这三行是防腐层欠的 ——
+        // `toolName` 让界面能自证（它不信 serverBacked，只信名字）；`serverBacked` 把
+        // "本机翻出一段文字"和"服务器真办成了"分开：`load_skill` 读的是 APK 内置手册，
+        // 一个字节没出网，它**不是**失败，但也绝不许亮绿灯说「办好了」。
+        toolName: e.toolName,
+        serverBacked:
+            agentToolIsServerBacked(e.toolName, remoteReached: _remoteReached),
+      ));
+    }
+    if (e is eng.AgentSkillLoaded) {
+      // 手册卡必须点得出**是哪一份**：只说「翻出本机自带的一份做法」就是老板那句「不知所谓」。
+      // 只对紧跟着 `load_skill` 的那一条发；其余情况宁可不发，也不给一张对不上号的卡。
+      final callId = _lastToolCallId;
+      if (callId == null || _lastToolName != AgentRunner.loadSkillToolName) return;
+      return _out.add(StepManualLoaded(
+        toolCallId: callId,
+        skillName: e.skillName,
+        deduped: e.deduped,
+      ));
     }
     if (e is eng.AgentToolSkipped) {
       // 注意 id 用的是**工具名**（引擎这条没有 callId）：它多半对不上任何已开的步骤，
@@ -349,12 +527,23 @@ class AgentBridgeSession
       // 报成 ok=false 会让界面把提问那一回合演成"没办成"，用户就找不到刚才是谁在问他。
       final done = e.stopReason == eng.AgentStopReason.completed ||
           e.stopReason == eng.AgentStopReason.awaitingUser;
+      // 留痕：真机上遇到过"transport 明明 ok、界面却说没拿到结果"，责任层说不清。
+      // 引擎怎么收口、投影判成 ok 没有，就在这里钉死一行。
+      agentStreamTrace('turn stop=${e.stopReason} projected_ok=$done '
+          'steps=${e.steps} text_chars=${e.text.length}');
       _turnFinishedEmitted = true;
       return _out.add(TurnFinished(
         ok: done,
         reply: e.text,
         usedTool: e.steps > 0,
         mode: e.steps > 0 ? 'llm+rule' : 'rule',
+        // 引擎按 transport 收口的那一轮必须让界面认出来：只有这一条能把聊天流换成
+        // **离线卡**（而不是挂着一排旧绿卡、底下补一句「没拿到结果」）。
+        // 以前这个参数没人填，离线屏在真机上永远出不来。
+        transportFailed: e.stopReason == eng.AgentStopReason.transport,
+        // 收口的传输码一并带上：界面据此分「真没连上」与「连上了但我们没接住」
+        // （后者名单在 `kAgentSelfInflictedCodes`，那一档不亮离线卡 —— 念「连不上」是谎报）。
+        transportCode: e.errorCode,
       ));
     }
     // 其余（step/start、skill/loaded、context/compact、circuit_open…）是过程性事件：
@@ -368,6 +557,10 @@ class AgentBridgeSession
     // 用户亲口的第一句话留着兜底：草稿没带灵感描述时用它替模型复述（服务端据此建任务单）。
     _firstUserText ??= t;
     _turnFinishedEmitted = false;
+    // 连通性证据**逐轮重估**：上一轮连上过不能替这一轮背书，否则断网之后旧绿卡会一直绿着。
+    _remoteReached = false;
+    _lastToolCallId = null;
+    _lastToolName = null;
     final turn = _turn;
     try {
       final r = await engine.ask(
@@ -387,18 +580,30 @@ class AgentBridgeSession
         // 降级必须让用户看见：装了却装作一切正常，比降级本身更糟。
         // 但**不许把同一句回复念两遍**：引擎收尾那条 TurnFinished 已经带过 r.text，
         // 这里再带一次，屏幕上就并排出现两条一模一样的人工回复（真机现象之一）。
-        if (!_out.isClosed) {
+        //
+        // 端侧自伤码那一档（`kAgentSelfInflictedCodes`：连上了、200 也拿到了，我们没接住）
+        // 不配挂「理解服务暂时没接上」这句 —— 与点亮离线卡是同一类谎报；引擎自己那条
+        // 真空收口（「这次没拿到结果…点重试」）已经把实话和出路都给完了，这里若无新话可说
+        // 就**不要再补一条空 TurnFinished**（第二遍空收口 = 同一句「没拿到结果」并排两遍）。
+        final selfHit = r.transportCode != null &&
+            kAgentSelfInflictedCodes.contains(r.transportCode);
+        final degradedNotice = <String>[
+          if (r.transportError != null && !selfHit) '理解服务暂时没接上，你的输入已保留，可稍后重试。',
+          if (r.budget != null) '这一轮被预算护栏拦住了。',
+          ...r.warnings,
+        ].join(' ');
+        final carriesNothingNew = selfHit &&
+            _turnFinishedEmitted &&
+            r.budget == null &&
+            r.warnings.isEmpty;
+        if (!carriesNothingNew && !_out.isClosed) {
           _out.add(TurnFinished(
             ok: false,
             // 引擎自己那条 TurnFinished 已经念过 r.text 了（真机上并排两条一模一样的
             // 人工回复就是这么来的）；只有它没发出来时这里才补念一次。
             reply: _turnFinishedEmitted ? null : r.text,
             usedTool: r.steps > 0,
-            notice: [
-              if (r.transportError != null) '理解服务暂时没接上，你的输入已保留，可稍后重试。',
-              if (r.budget != null) '这一轮被预算护栏拦住了。',
-              ...r.warnings,
-            ].join(' '),
+            notice: degradedNotice,
           ));
         }
       }

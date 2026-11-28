@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../assistant/assistant_voice.dart';
 import '../../create/creation_ui.dart';
+import '../engine/agent_offline_copy.dart';
+import 'agent_step_tile.dart';
 import 'agent_view_model.dart';
 
 /// 伴创输入区：打字 + 语音发送 + 显式「交给小助手」。
@@ -52,8 +54,30 @@ class _AgentComposerState extends State<AgentComposer> {
   Future<void> _send() async {
     final t = _input.text.trim();
     if (t.isEmpty) return;
-    _input.clear();
-    await widget.controller.send(t);
+    final sent = await widget.controller.send(t);
+    // 没真发出去（离线被闸门挡下）就**不许清框**：真机上按了发送、字没了、屏幕上
+    // 什么都没发生 —— 那是"演"里最伤用户的一条。字留在框里，连上再点一次「重试」。
+    if (sent) _input.clear();
+  }
+
+  /// 这颗钮此刻到底是「发送」还是「重试」。
+  ///
+  /// 两条来源，各自对应一种"失败要留一颗还能点的钮"：
+  ///  · `offline` —— 断网那一屏（含离线卡场景），**框里有字也照样是重试**，与旧行为逐字一致；
+  ///  · `lastFailedText != null` 且框是空的 —— 传输失败但**没亮离线卡**的那些档
+  ///    （端侧自伤码：连上了、200 也拿到了，是我们没接住 —— 见 `kAgentSelfInflictedCodes`）。
+  ///    框里有字时**发送优先**：不能拿用户刚打的新话去顶掉他上一次没成的原话。
+  /// tap 时机会再判一次框内文字（本 widget 不监听输入，build 时的读数可能旧）。
+  bool _retryMode(AgentUiState s, bool hasText) =>
+      !s.busy && (s.offline || (!hasText && s.lastFailedText != null));
+
+  void _onSendButton(AgentUiState s) {
+    final hasText = _input.text.trim().isNotEmpty;
+    if (_retryMode(s, hasText)) {
+      widget.controller.retryLast();
+      return;
+    }
+    if (!s.busy) _send();
   }
 
   @override
@@ -109,6 +133,19 @@ class _AgentComposerState extends State<AgentComposer> {
               );
             },
           ),
+        // 进行中状态（2026-11-28 真流式）：按下发送之后，输入区这一行就是"它还活着"的凭据。
+        // 为什么放输入区而不是只放聊天区：聊天流可能被滚走，而**第一条消息之前聊天区还是空态**，
+        // 那时上面根本没地方长字 —— 用户盯着的正是自己刚按下的这颗钮。
+        // 读数只来自秒表本身（真实等待时长），界面上没有"预计几秒"这类编出来的承诺。
+        if (state.busy)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, left: 2),
+            child: AgentThinkingTile(
+              label: state.activityLabel ?? '助手在想…',
+              clock: state.thinkingClock,
+              showSpinner: false,
+            ),
+          ),
         Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
@@ -137,7 +174,11 @@ class _AgentComposerState extends State<AgentComposer> {
               AssistantVoiceButton(controller: v),
               const SizedBox(width: 6),
             ],
-            _SendButton(state: state, onTap: _send),
+            _SendButton(
+              state: state,
+              retry: _retryMode(state, _input.text.trim().isNotEmpty),
+              onTap: () => _onSendButton(state),
+            ),
           ],
         ),
       ],
@@ -146,19 +187,41 @@ class _AgentComposerState extends State<AgentComposer> {
 }
 
 class _SendButton extends StatelessWidget {
-  const _SendButton({required this.state, required this.onTap});
+  const _SendButton({
+    required this.state,
+    required this.retry,
+    required this.onTap,
+  });
   final AgentUiState state;
+
+  /// 这一档是不是「重试」（判据在 `_AgentComposerState._retryMode`，
+  /// 由它算好传进来 —— 按钮自己不再猜）。
+  final bool retry;
+
+  /// 「发送」/「重试」的唯一去处（重试 = `controller.retryLast`，把原话**原样**再发一次）。
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final enabled = !state.busy;
+    // 连不上服务器的时候这颗钮**必须还是能点的**，并且不许灰：
+    // 一颗灰掉的钮 = 用户只剩"杀掉进程重开"这一条路，而那正是老板判词里"感觉干不了活"。
+    // （正在说话时仍按老口径给出"等它说完"的原因 —— 那是另一种忙，不是连不上。）
+    final enabled = retry || !state.busy;
     return Semantics(
       button: true,
+      // 「重试」这一档恒可点（离线时它是唯一的出路）；忙那一档照旧如实标不可点 + 给原因
+      // （§11.6）。语义节点说的必须就是 InkWell 真做的事，否则读屏用户点到的是一颗空钮。
       enabled: enabled,
-      hint: enabled ? null : '助手正在说话，等它说完再发',
-      label: '发送',
+      label: retry ? kAgentRetryLabel : '发送',
+      // 没亮离线卡的那档「重试」（端侧自伤码：连上了但我们没接住）**不许念"连不上服务器"** ——
+      // 对拿到过 200 的一轮说"连不上"，与"超时被当断网"是同一类谎报。
+      hint: retry
+          ? (state.offline
+              ? '连不上服务器，点这颗把刚才那句原样再发一次'
+              : '点这颗把刚才那句原样再发一次')
+          : (enabled ? null : '助手正在说话，等它说完再发'),
       child: Opacity(
+        // 离线不是"没准备好"，不许用半透明把出路画成一件不能做的事。
         opacity: enabled ? 1 : .45,
         child: Material(
           color: CreationPalette.violet.withValues(alpha: .16),
@@ -166,11 +229,14 @@ class _SendButton extends StatelessWidget {
           child: InkWell(
             customBorder: const CircleBorder(),
             onTap: enabled ? onTap : null,
-            child: const SizedBox(
+            child: SizedBox(
               width: 42,
               height: 42,
-              child: Icon(Icons.send_rounded,
-                  size: 19, color: CreationPalette.violetBright),
+              child: Icon(
+                retry ? Icons.refresh_rounded : Icons.send_rounded,
+                size: 19,
+                color: CreationPalette.violetBright,
+              ),
             ),
           ),
         ),

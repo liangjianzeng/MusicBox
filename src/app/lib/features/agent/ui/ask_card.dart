@@ -5,9 +5,12 @@ import 'agent_view_model.dart';
 
 /// 主动提问卡（方案 §6.1 / 契约 v5.5.8~⑨）。
 ///
-/// · 每题 2–4 个选项（服务端夹死），**推荐项**用 `recommended_idx` 高亮：
-///   cyan 下沿描边 + 一行「AI 推荐」小标（§11.4：不新造"推荐"色）。
-/// · 必须能「跳过这题」：跳过 = 按推荐项填（与标准档同一语义），且界面上说清。
+/// · 每题 2–4 个选项（服务端夹死），**推荐项**用 `recommended_idx` 高亮 —— 屏上只留
+///   这一处记号（推荐项自己的青色下划线）：它直接指出是**哪一项**。标题旁的「有推荐」
+///   徽章与未选时那句「或直接跳过用推荐的「X」」说的是同一件事，2026-11-29 判为
+///   「同一件事念三遍」删掉（§11.4：不新造"推荐"色；「AI 推荐」的说法留在语义节点里，
+///   读屏用户照样知道，屏上不重复念）。
+/// · 必须能「跳过这题」：跳过 = 按推荐项填（与标准档同一语义），跳过后状态行如实回显。
 /// · 选项自带 `set` 载荷，界面只渲染 label，绝不把参数名/英文标签漏给用户。
 /// · 每个可点件都有语义节点；不可点时 `hint` 说清为什么（§11.6）。
 class AgentAskCard extends StatelessWidget {
@@ -50,41 +53,17 @@ class AgentAskCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(
-                  question.title.isEmpty ? '再告诉我一件事' : question.title,
-                  style: const TextStyle(
-                    color: CreationPalette.text,
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w800,
-                    height: 1.35,
-                  ),
-                ),
-              ),
-              if (rec != null)
-                Container(
-                  margin: const EdgeInsets.only(left: 8, top: 2),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: CreationPalette.cyan.withValues(alpha: .12),
-                    borderRadius: BorderRadius.circular(999),
-                    border:
-                        Border.all(color: CreationPalette.cyan.withValues(alpha: .35)),
-                  ),
-                  child: const Text(
-                    '有推荐',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      color: CreationPalette.cyan,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-            ],
+          // 题干。标题行原来还挂着一枚「有推荐」徽章 —— 它和推荐项的青色下划线、
+          // 状态行那句「或直接跳过用推荐的「X」」是同一件事念三遍（2026-11-29），
+          // 三处只留下划线那一处：徽章只会说"有个推荐"，不说在哪儿，最先删的就是它。
+          Text(
+            question.title.isEmpty ? '再告诉我一件事' : question.title,
+            style: const TextStyle(
+              color: CreationPalette.text,
+              fontSize: 14.5,
+              fontWeight: FontWeight.w800,
+              height: 1.35,
+            ),
           ),
           if ((leading ?? '').isNotEmpty || (question.hint ?? '').isNotEmpty)
             Padding(
@@ -151,7 +130,10 @@ class AgentAskCard extends StatelessWidget {
           ? '这题先跳过，按常规做法来'
           : '已跳过，先用推荐的「${rec.label}」，随时能改';
     }
-    return rec == null ? '选一个，或者跳过' : '选一个，或直接跳过用推荐的「${rec.label}」';
+    // 未选：不报推荐的名 —— 「哪一项是推荐的」由选项自己的青色下划线指（唯一留的那处）。
+    // 原话「选一个，或直接跳过用推荐的「X」」把同一件事念了第三遍（另两遍是徽章与下划线），
+    // 2026-11-29 收掉；跳过钮原样在右边，指引不缺。
+    return '选一个，或者跳过';
   }
 }
 
@@ -306,65 +288,6 @@ class _SkipButton extends StatelessWidget {
   }
 }
 
-/// 主动提问卡片区：至多 3 题，与聊天流**同屏**（不是弹层、不是分步向导）。
-class AgentAskSection extends StatelessWidget {
-  const AgentAskSection({
-    super.key,
-    required this.state,
-    required this.controller,
-    this.maxQuestions = kAgentAskBudget,
-  });
-
-  final AgentUiState state;
-  final AgentUiController controller;
-  final int maxQuestions;
-
-  @override
-  Widget build(BuildContext context) {
-    final qs = state.questions.length <= maxQuestions
-        ? state.questions
-        : state.questions.sublist(0, maxQuestions);
-    if (qs.isEmpty) return const SizedBox.shrink();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        CreationSectionLabel(
-          '先定这几件事',
-          trailing: state.unansweredCount == 0
-              ? '都齐了'
-              : '还差 ${state.unansweredCount} 题',
-        ),
-        if ((state.askLead ?? '').isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              state.askLead!,
-              style: const TextStyle(
-                color: CreationPalette.muted,
-                fontSize: 12.5,
-                height: 1.4,
-              ),
-            ),
-          ),
-        for (var i = 0; i < qs.length; i++) ...[
-          AgentAskCard(
-            key: ValueKey('ask_${qs[i].qIdx}'),
-            question: qs[i],
-            selectedIdx: state.answers[qs[i].qIdx],
-            skipped: state.skipped.contains(qs[i].qIdx),
-            enabled: !state.askLocked && !state.busy,
-            disabledReason: state.askLocked
-                ? '已经交给你拍板过了，这一轮不再改'
-                : '助手还在说话，说完就能选',
-            leading: i == 0 ? state.askLead : null,
-            onSelect: (optIdx) => controller.selectOption(qs[i].qIdx, optIdx),
-            onSkip: state.skipped.contains(qs[i].qIdx)
-                ? null
-                : () => controller.skipQuestion(qs[i].qIdx),
-          ),
-          const SizedBox(height: 10),
-        ],
-      ],
-    );
-  }
-}
+// ———— 2026-11-29：`AgentAskSection` 已删除（死代码）。
+// 页面上渲染提问卡的是 `agent_ask_panel.dart` 的 `AgentAskPanel`（同一份 state.questions，
+// 一处渲染）；卡片本体 [AgentAskCard] 仍在用、测试钉着，留在上面。
