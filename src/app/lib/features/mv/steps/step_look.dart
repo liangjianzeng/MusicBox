@@ -82,6 +82,8 @@ class _StepLookState extends ConsumerState<StepLook> {
         ref
             .read(mvProjectDetailProvider(projectId).notifier)
             .refresh(quiet: true);
+        // 后台任务态也要跟着刷：否则任务失败后本帧永远停留在「已提交，等待出图」
+        ref.read(mvWizardProvider(widget.workId).notifier).syncJobs();
       },
     );
     _wsSub = ref
@@ -198,10 +200,16 @@ class _StepLookState extends ConsumerState<StepLook> {
                         ? '定妆视频已回传，角度帧机检结果生成中。'
                         : castImages.isNotEmpty
                             ? '定妆照已回传，点选一张后拍摄定妆视频。'
-                            : wizard.jobNote ??
+                            : wizard.castJobFailed
+                                    ? '定妆照生成失败：${wizard.castJobError ?? '引擎未回报原因'}。可点下方「重拍定妆照」。'
+                                    : wizard.videoJobFailed
+                                        ? '定妆视频生成失败：${wizard.videoJobError ?? '引擎未回报原因'}。可点下方「重拍定妆视频」。'
+                                        : wizard.jobNote ??
                                 '定妆照任务已提交，等待剧组出图（约 15 秒/张 ×3）。'));
     final lookBusy = detailState.error == null &&
         !confirmed &&
+        !wizard.castJobFailed &&
+        !wizard.videoJobFailed &&
         (castImages.isEmpty || (castVideo.isNotEmpty && !frameReady));
 
     return MvLeaveGuard(
@@ -277,6 +285,44 @@ class _StepLookState extends ConsumerState<StepLook> {
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : Icon(Icons.videocam, size: 16),
                 label: Text(castVideo.isEmpty ? '用这张拍定妆视频' : '重新拍定妆视频',
+                    style: TextStyle(fontSize: 12.5)),
+              ),
+            ),
+          // 失败必须给出路：任务到 failed/canceled 终态时显出重拍入口（不是"再等等"）。
+          if (!confirmed && (wizard.castJobFailed || wizard.videoJobFailed))
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        setState(() => _busy = true);
+                        try {
+                          final err = wizard.castJobFailed
+                              ? await n.retryCastImage()
+                              : await n.retryCastVideo(pickedUrl);
+                          if (!mounted) return;
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                              content: Text(err ??
+                                  (wizard.castJobFailed
+                                      ? '定妆照已重新发起'
+                                      : '定妆视频已重新发起'))));
+                          ref
+                              .read(
+                                  mvProjectDetailProvider(project.id).notifier)
+                              .refresh(quiet: true);
+                        } finally {
+                          if (mounted) setState(() => _busy = false);
+                        }
+                      },
+                icon: _busy
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(Icons.refresh_rounded, size: 16),
+                label: Text(wizard.castJobFailed ? '重拍定妆照' : '重拍定妆视频',
                     style: TextStyle(fontSize: 12.5)),
               ),
             ),

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 
 import '../../core/api_client.dart';
+import '../../core/models.dart';
 
 /// MV 特性域 API 客户端 —— 本特性所有接口调用集中于此（单一真源文件）。
 ///
@@ -93,6 +94,11 @@ class MvApiClient {
     final d = await _call(() => _api.http.post('/v1/mv/image', data: fd));
     return '${(d as Map?)?['image_id'] ?? ''}';
   }
+
+  /// GET /v1/jobs/:id —— 复用全站任务状态端点（非 MV 专有），用于把派发出去的
+  /// cast_image / cast_video 任务**盯到终态**：只靠"没等到图"判失败＝猜，猜错就是把
+  /// 用户晾在「已提交，等待出图」上。失败原因取服务端 error.{code,message} 原文。
+  Future<Job> job(String id) => _api.job(id);
 
   /// POST /v1/mv/projects/:id/jobs
   /// body：{type:"cast_image"|"cast_video"|"storyboard"|"preview"|"shoot"|"compose", params?}

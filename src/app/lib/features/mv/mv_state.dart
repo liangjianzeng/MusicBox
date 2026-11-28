@@ -38,6 +38,12 @@ class MvWizardState {
     this.resumeError,
     this.project, // 提交成功后的项目（步③依赖）
     this.jobNote, // cast_image 派发结果如实记录（失败也不装成功）
+    this.castJobId,
+    this.castJobState,
+    this.castJobError,
+    this.videoJobId,
+    this.videoJobState,
+    this.videoJobError,
     this.lookConfirmed = false, // 步③帧格拍板已固化（门禁依据）
   });
 
@@ -58,7 +64,34 @@ class MvWizardState {
   final String? resumeError;
   final MvProject? project;
   final String? jobNote;
+  // 派发出去的后台任务句柄（真源＝GET /v1/jobs/:id）。jobNote 只是文案，任务态必须能走到终态：
+  // 定妆照任务失败曾让步③永久显示「定妆照任务已提交，等待出图」——castImages 永远为空 ⇒
+  // 兜底文案永远命中 ⇒ busy 永远为 true，用户既看不到失败也点不到重试。
+  final String? castJobId;
+  final String? castJobState; // queued|leased|running|done|failed|canceled
+  final String? castJobError; // 失败原因（服务端 error.message 原文，不许吞成"失败了"）
+  final String? videoJobId;
+  final String? videoJobState;
+  final String? videoJobError;
   final bool lookConfirmed;
+
+  bool get castJobFailed =>
+      castJobId != null &&
+      (castJobState == 'failed' || castJobState == 'canceled');
+  bool get videoJobFailed =>
+      videoJobId != null &&
+      (videoJobState == 'failed' || videoJobState == 'canceled');
+  /// 后台任务还在跑（未终态）——页面用它决定是否显示忙态，不许拿"没数据"当忙
+  bool get castJobInFlight =>
+      castJobId != null &&
+      castJobState != 'done' &&
+      castJobState != 'failed' &&
+      castJobState != 'canceled';
+  bool get videoJobInFlight =>
+      videoJobId != null &&
+      videoJobState != 'done' &&
+      videoJobState != 'failed' &&
+      videoJobState != 'canceled';
 
   bool get hasWork => workId != null;
 
@@ -94,6 +127,15 @@ class MvWizardState {
     bool clearResumeError = false,
     MvProject? project,
     String? jobNote,
+    String? castJobId,
+    String? castJobState,
+    String? castJobError,
+    String? videoJobId,
+    String? videoJobState,
+    String? videoJobError,
+    bool clearJobNote = false,
+    bool resetCastJob = false,
+    bool resetVideoJob = false,
     bool? lookConfirmed,
   }) =>
       MvWizardState(
@@ -116,7 +158,13 @@ class MvWizardState {
         resumeError:
             clearResumeError ? null : (resumeError ?? this.resumeError),
         project: project ?? this.project,
-        jobNote: jobNote ?? this.jobNote,
+        jobNote: clearJobNote ? null : (jobNote ?? this.jobNote),
+        castJobId: resetCastJob ? null : (castJobId ?? this.castJobId),
+        castJobState: resetCastJob ? null : (castJobState ?? this.castJobState),
+        castJobError: resetCastJob ? null : (castJobError ?? this.castJobError),
+        videoJobId: resetVideoJob ? null : (videoJobId ?? this.videoJobId),
+        videoJobState: resetVideoJob ? null : (videoJobState ?? this.videoJobState),
+        videoJobError: resetVideoJob ? null : (videoJobError ?? this.videoJobError),
         lookConfirmed: lookConfirmed ?? this.lookConfirmed,
       );
 }
@@ -268,13 +316,8 @@ class MvWizardNotifier extends StateNotifier<MvWizardState> {
         throw ApiException(code: 'INTERNAL', message: '项目创建异常，请重试');
       }
       state = state.copyWith(submitting: false, project: project, step: 2);
-      // 派发定妆照任务（失败不吞：如实记录 jobNote，步③呈现）
-      try {
-        await _api.createJob(project.id, 'cast_image');
-        state = state.copyWith(jobNote: '定妆照任务已提交，等待出图');
-      } on ApiException catch (e) {
-        state = state.copyWith(jobNote: '定妆照任务提交失败：${e.zh}');
-      }
+      // 派发定妆照任务（失败不吞：如实记录 jobNote，并**记下 job 句柄盯到终态**）
+      await _dispatchCastImage(project.id);
       return true;
     } on ApiException catch (e) {
       state = state.copyWith(submitting: false, submitError: e.zh);
@@ -283,6 +326,101 @@ class MvWizardNotifier extends StateNotifier<MvWizardState> {
       state = state.copyWith(submitting: false, submitError: '提交失败，请稍后重试');
       return false;
     }
+  }
+
+  /// 派发定妆照任务并**盯到终态**：jobNote 只是过渡文案，页面呈现的真源是 castJobState。
+  /// 失败原因来自服务端 error.message 原文，不吞、不改写成"失败了"三个字。
+  Future<void> _dispatchCastImage(String projectId) async {
+    try {
+      final r = await _api.createJob(projectId, 'cast_image');
+      final jid = (r['job_id'] ?? '').toString();
+      // 注意：这里**不能**带 resetCastJob —— copyWith 里重置优先于赋值，会连刚拿到的
+      // job 句柄一起清掉（写过一次，判词 V46-⑤ 当场抓到）。重置只发生在重试入口。
+      state = state.copyWith(
+        castJobId: jid.isEmpty ? null : jid,
+        castJobState: jid.isEmpty ? null : 'queued',
+        jobNote: '定妆照任务已提交，等待出图',
+      );
+    } on ApiException catch (e) {
+      state = state.copyWith(
+          resetCastJob: true, jobNote: '定妆照任务提交失败：${e.zh}');
+    }
+  }
+
+  /// 步③「重拍定妆照」入口：只在失败/已取消终态下放行。
+  /// 成功或在跑时重复派发＝白烧算力与额度，所以这里挡死，交回页面置灰。
+  Future<String?> retryCastImage() async {
+    final p = state.project;
+    if (p == null) return '项目尚未创建，请先完成选曲与选角';
+    if (state.lookConfirmed) return '定妆已拍板固化，无需重拍';
+    if (state.castJobInFlight) return '定妆照任务仍在进行中，请稍候';
+    state = state.copyWith(resetCastJob: true, clearJobNote: true);
+    await _dispatchCastImage(p.id);
+    return state.castJobId == null ? '定妆照任务发起失败，请重试' : null;
+  }
+
+  /// 步③轮询用：把派发过的后台任务同步到真源（GET /v1/jobs/:id）。
+  /// 只打未终态的任务；已终态不再重复请求。**查询失败维持原状**——
+  /// 把"我查不到"渲染成"任务失败了"是另一种撒谎。
+  Future<void> syncJobs() async {
+    await Future.wait([_syncOneJob(cast: true), _syncOneJob(cast: false)]);
+  }
+
+  Future<void> _syncOneJob({required bool cast}) async {
+    final id = cast ? state.castJobId : state.videoJobId;
+    final cur = cast ? state.castJobState : state.videoJobState;
+    if (id == null || id.isEmpty) return;
+    if (cur == 'done' || cur == 'failed' || cur == 'canceled') return;
+    final Job j;
+    try {
+      j = await _api.job(id);
+    } on ApiException {
+      return;
+    } catch (_) {
+      return;
+    }
+    final reason = j.status == 'failed' ? _jobFailReason(j) : null;
+    final note = _jobNoteFor(cast, j.status, reason);
+    if (cast) {
+      state = state.copyWith(
+        castJobState: j.status,
+        jobNote: note,
+        clearJobNote: note == null,
+      );
+    } else {
+      state = state.copyWith(
+        videoJobState: j.status,
+        jobNote: note,
+        clearJobNote: note == null,
+      );
+    }
+  }
+
+  static String? _jobNoteFor(bool cast, String status, String? reason) {
+    final what = cast ? '定妆照' : '定妆视频';
+    switch (status) {
+      case 'failed':
+        return '$what生成失败：${reason ?? '引擎未回报原因'}';
+      case 'canceled':
+        return '$what任务已取消，可重新发起。';
+      case 'running':
+      case 'leased':
+        return '$what生成中…';
+      case 'done':
+        return null; // 交回数据驱动的文案（有图报图，有片报片）
+      default:
+        return '$what任务已提交，排队中';
+    }
+  }
+
+  static String _jobFailReason(Job j) {
+    final e = j.error;
+    final code = (e?['code'] ?? '').toString().trim();
+    final msg = (e?['message'] ?? '').toString().trim();
+    if (code.isNotEmpty && msg.isNotEmpty) return '$code $msg';
+    if (msg.isNotEmpty) return msg;
+    if (code.isNotEmpty) return code;
+    return '引擎未回报原因';
   }
 
   /// 步③帧格拍板固化：frame_sel 为 [{url,score,sel}]（契约 v2.1），
@@ -320,18 +458,31 @@ class MvWizardNotifier extends StateNotifier<MvWizardState> {
     }
   }
 
-  /// 步③「拍定妆视频」派发（cast_video 需已选定妆照 url；失败如实返回错误）
+  /// 步③「拍定妆视频」派发（cast_video 需已选定妆照 url；失败如实返回错误）。
+  /// 同样记 job 句柄：约需 5 分钟是**预估**，真源是任务状态，失败必须能显出来并允许重拍。
   Future<String?> dispatchCastVideo(String castImageUrl) async {
     final p = state.project;
     if (p == null || castImageUrl.isEmpty) return '请先挑选定妆照';
     try {
-      await _api
+      final r = await _api
           .createJob(p.id, 'cast_video', {'cast_image_url': castImageUrl});
-      state = state.copyWith(jobNote: '定妆视频任务已提交，约需 5 分钟');
+      final jid = (r['job_id'] ?? '').toString();
+      state = state.copyWith(
+        videoJobId: jid.isEmpty ? null : jid,
+        videoJobState: jid.isEmpty ? null : 'queued',
+        jobNote: '定妆视频任务已提交，约需 5 分钟',
+      );
       return null;
     } on ApiException catch (e) {
       return mvUserVisibleError(e);
     }
+  }
+
+  /// 步③「重拍定妆视频」：仅在失败/取消终态放行（同 retryCastImage 的白烧算力考量）
+  Future<String?> retryCastVideo(String castImageUrl) async {
+    if (state.videoJobInFlight) return '定妆视频任务仍在进行中，请稍候';
+    state = state.copyWith(resetVideoJob: true, clearJobNote: true);
+    return dispatchCastVideo(castImageUrl);
   }
 }
 
