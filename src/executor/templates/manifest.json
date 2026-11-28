@@ -19,7 +19,9 @@
         "WIDTH": "864",
         "HEIGHT": "1536",
         "SEED": "uint32（每候选 +1 派生）",
-        "REF_IMAGE_1..3": "identity reference 文件名（/upload/image 上传后回填；AI 脸档由 runner 置为占位/删节点）"
+        "REF_IMAGE_1": "identity reference #1 文件名（/upload/image 上传后回填）。**本模板今天没有调用方**：真人通道走 h3-image-photo、AI 脸档走 h3-image-broll；谁要接回这条路，三张必须都填，漏一张 applyParams 会把字面量 <REF_IMAGE_n> 交给 ComfyUI",
+        "REF_IMAGE_2": "identity reference #2 文件名（同上，必须真填）",
+        "REF_IMAGE_3": "identity reference #3 文件名（同上，必须真填）"
       },
       "vram_profile": "生图族驻 ~37G（DiT 20G + TE 15G + image VAE 1.1G；TE 与视频族共享）",
       "evidence": {
@@ -114,7 +116,15 @@
       "tmpl_sha16": "f74bd525e9576cd1",
       "placeholder": false,
       "family": "h3image",
-      "note": "2026-11-28 真人通道定妆母版：真 img2img（LoadImage→VAEEncode→latent），denoise 由执行侧按档位传入。实测身份余弦（buffalo_l，同图对自分 0.94 为天花板）：denoise .1→0.80 .2→0.66(过线) .35→0.48 .55→0.29；h3-image-cast(denoise1)→-0.00~0.24、h3-image-edit(0.85)→0.05~0.11 均非同人。故真人通道禁走造脸模板。"
+      "note": "2026-11-28 真人通道定妆母版：真 img2img（LoadImage→VAEEncode→latent），denoise 由执行侧按档位传入。实测身份余弦（buffalo_l，同图对自分 0.94 为天花板）：denoise .1→0.80 .2→0.66(过线) .35→0.48 .55→0.29；h3-image-cast(denoise1)→-0.00~0.24、h3-image-edit(0.85)→0.05~0.11 均非同人。故真人通道禁走造脸模板。",
+      "params": {
+        "PROMPT": "画面/气质描述（照片档只做轻度处理，不重画身份）",
+        "WIDTH": "输出宽（端上档 736）",
+        "HEIGHT": "输出高（端上档 1312）",
+        "SEED": "uint32，逐候选递增（seedBase + i）",
+        "REF_IMAGE": "用户原片文件名（/upload/image 上传后回填）——真人通道的**身份母版**，禁走造脸模板",
+        "DENOISE": "处理力度 0.1/0.2/0.3 三档；必须如实交付到 meta.denoise，端上要显示处理力度"
+      }
     }
   }
 }

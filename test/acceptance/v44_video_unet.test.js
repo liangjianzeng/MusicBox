@@ -109,4 +109,29 @@ describe('V44 · 视频主模型挑选（档位真源＝引擎文件列表，不
       'V44-⑥ 清单要把 UNET 入参的来路写清楚（档位由车道现挑），实际 '
         + JSON.stringify(((reg['h3-fl2va'] || {}).params || {}).UNET));
   });
+
+  // 今天真正的根因不是"忘了改 hash"，而是**往模板里加了个占位符，却没人负责填它**：
+  // 这种错在派单那一刻才炸，而且炸在用户按「用这张拍定妆视频」的时候。所以钉成机检：
+  // 模板里出现的每个 <PLACEHOLDER> 都必须在清单 params 里登记，漏一个判红。
+  it('V44-⑦ 模板里每个占位符都必须有人负责填（清单 params 必须覆盖）', () => {
+    const dir = path.join(__dirname, '..', '..', 'src', 'executor', 'templates');
+    const reg = (JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).templates) || {};
+    for (const [id, entry] of Object.entries(reg)) {
+      const tpl = JSON.parse(fs.readFileSync(path.join(dir, id + '.json'), 'utf8'));
+      const need = new Set();
+      for (const node of Object.values(tpl)) {
+        for (const v of Object.values((node && node.inputs) || {})) {
+          if (typeof v === 'string') {
+            const m = v.match(/^<([A-Z0-9_]+)>$/);
+            if (m) need.add(m[1]);
+          }
+        }
+      }
+      const documented = Object.keys((entry.params) || {});
+      const missing = [...need].filter((k) => !documented.includes(k));
+      assert.deepStrictEqual(missing, [],
+        'V44-⑦ ' + id + ' 模板用到但清单未登记的占位符：' + JSON.stringify(missing)
+          + '（没人登记就没人负责填，派单那一刻才炸——2026-11-28 的 <UNET> 就是这么踩的）');
+    }
+  });
 });
