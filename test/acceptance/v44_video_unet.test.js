@@ -81,4 +81,32 @@ describe('V44 · 视频主模型挑选（档位真源＝引擎文件列表，不
       'V44-⑤ 主模型必须由车道注入（档位真源在引擎侧），模板里写死文件名＝把一台机器的目录钉进代码，实际 '
         + JSON.stringify(v));
   });
+
+  // 本条是 2026-11-28 自己踩出来的：改了 h3-fl2va.json 没同步 manifest 的 tmpl_sha16，
+  // `bash scripts/verify.sh --full` **全绿放行**，直到真派单才被 COMFY_TMPL_DRIFT 拒绝。
+  // 守卫本身是对的（故障关闭），错在自己把"执行期才炸"的问题留到了执行期——所以钉成机检。
+  it('V44-⑥ 模板清单与磁盘文件必须逐一对得上（tmpl_sha16 锁不许飘）', () => {
+    const dir = path.join(__dirname, '..', '..', 'src', 'executor', 'templates');
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    const reg = manifest.templates || {};
+    const sha16 = (buf) => require('node:crypto').createHash('sha256')
+      .update(Buffer.from(buf.toString('utf8').replace(/\r\n/g, '\n'), 'utf8')).digest('hex').slice(0, 16);
+    const disk = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'manifest.json').sort();
+    for (const f of disk) {
+      const id = f.replace(/\.json$/, '');
+      const entry = reg[id];
+      assert.ok(entry, 'V44-⑥ 磁盘上有 ' + f + ' 但清单没登记：执行时会被 COMFY_TMPL_DRIFT 拒跑');
+      const got = sha16(fs.readFileSync(path.join(dir, f)));
+      assert.strictEqual(got, entry.tmpl_sha16,
+        'V44-⑥ ' + id + ' 磁盘 hash=' + got + ' 与清单登记=' + entry.tmpl_sha16
+          + ' 不符：改了模板必须同步 manifest，否则派单那一刻才炸（今天就是这么踩的）');
+    }
+    for (const id of Object.keys(reg)) {
+      assert.ok(disk.includes(id + '.json'), 'V44-⑥ 清单登记了 ' + id + ' 但磁盘上没有该模板文件');
+    }
+    // 本条判词自己盯的那颗钉：h3-fl2va 必须带 UNET 占位，清单也得知道有这个入参
+    assert.ok(String(((reg['h3-fl2va'] || {}).params || {}).UNET || '').includes('pickVideoUnet'),
+      'V44-⑥ 清单要把 UNET 入参的来路写清楚（档位由车道现挑），实际 '
+        + JSON.stringify(((reg['h3-fl2va'] || {}).params || {}).UNET));
+  });
 });

@@ -56,14 +56,15 @@
       "note": "由已真机验证的 h3-image-cast 去掉身份垫图输入派生；纯文生图分支尚未在 Spark 真机单独验收，不伪造 evidence"
     },
     "h3-fl2va": {
-      "tmpl_sha16": "55b0dfe955b7ce15",
+      "tmpl_sha16": "0dfc1c182c6111bd",
       "placeholder": false,
       "family": "h3video",
       "endpoint": "spark",
       "comfy_commit": "1e719279f56558b2c6d5d2f2aa590b197559f1f6",
       "cn_commits": {},
       "weights": [
-        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors 20G",
+        "diffusion_models/MiniMax-H3_FL2VA-NVFP4.safetensors 10.86G（16GB 卡首选，sha256 1519c19084ba0387a5f5c3983fcf32aee5923045de1ef4e44c04ca2e2ba486e5，与仓库 FL2VA/SHA256SUMS 实测一致）",
+        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors 20G（回落档：显存 15.93G 装不下，只能 Staged 流式）",
         "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors 1.9G",
         "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors 15G",
         "vae/minimax_h3_video_vae_fp16.safetensors 4.9G",
@@ -76,7 +77,8 @@
         "HEIGHT": "1312",
         "LENGTH": "124（5.17s @24fps）",
         "STEPS": "4（turbo4 恒定）",
-        "SEED": "uint32"
+        "SEED": "uint32",
+        "UNET": "主模型文件名，由 lanes/mv.js 的 pickVideoUnet() 问引擎 /object_info/UNETLoader 现挑（NVFP4 > pruned int8 > fl2va），探测失败回落 int8"
       },
       "vram_profile": "视频族 +~27G（DiT 20G + turbo4 LoRA 1.9G + video VAE 4.9G + audio VAE 0.6G；TE 共享）；三族+生乐 同时驻实测 ram_free 40.4→44.6G（阈值 20G 留裕 ≥20G）",
       "evidence": {
