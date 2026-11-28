@@ -1769,8 +1769,7 @@ final agentUiProvider =
   final controller = AgentUiController(
     session: ref.watch(agentSessionProvider),
     tickets: ref.watch(agentTicketGatewayProvider),
-    // TEMPORARY-BUGGY-BUILD-FOR-REPRO（2026-11-29 真机复现用，验完立即还原成 FIXED 版）：
-    styleCatalog: styleCatalogOfConfig(ref.watch(remoteConfigProvider)),
+    styleCatalog: styleCatalogOfConfig(ref.read(remoteConfigProvider)),
     isOnline: () {
       try {
         return ref.read(sessionProvider).netOnline &&
