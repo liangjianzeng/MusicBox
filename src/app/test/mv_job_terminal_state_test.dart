@@ -1,6 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:musicbox/core/state.dart';
+import 'package:musicbox/core/ws_client.dart';
+import 'package:musicbox/features/mv/steps/step_look.dart';
 import 'dart:io';
 
 import 'package:musicbox/core/models.dart';
@@ -88,6 +92,9 @@ void main() {
       expect(st.jobNote!, contains('定妆照生成失败'),
           reason: '还在说「已提交，等待出图」＝把失败说成排队，实际就是这次的用户可见缺陷');
       expect(st.jobNote!, contains('COMFY_FAILED'), reason: '错误码是排查线索，不许丢');
+      expect(st.castJobError, contains('COMFY_FAILED'),
+          reason: '页面读的是 castJobError；只写 jobNote 会退化成「引擎未回报原因」');
+      expect(st.castJobError, contains('引擎显存不足'));
       expect(st.jobNote!, contains('引擎显存不足'), reason: '服务端 message 必须原样可见');
     });
 
@@ -161,6 +168,50 @@ void main() {
       await n.syncJobs();
       expect(api.jobCalls, callsAfterFirst,
           reason: '已终态的任务不该再被反复查询：一次定性，之后靠重拍重新起句柄');
+    });
+
+    testWidgets('V46-⑧ 失败终态必须真渲染出失败文案与可点的重拍入口（不是只写在源码里）',
+        (tester) async {
+      tester.view.physicalSize = const Size(1200, 2400);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final api = _FakeMvApi()
+        ..jobValue = _job('failed',
+            error: const {'code': 'COMFY_FAILED', 'message': '引擎显存不足，权重装不进显存'});
+      final ws = WsClient(wsUrl: 'ws://127.0.0.1:1/ws', tokenProvider: () => null);
+      final container = ProviderContainer(overrides: [
+        mvApiClientProvider.overrideWithValue(api),
+        wsClientProvider.overrideWithValue(ws),
+      ]);
+      addTearDown(ws.dispose);
+      addTearDown(container.dispose);
+      final n = container.read(mvWizardProvider('w1').notifier);
+      n.setWork(Work.fromMap(const {'id': 'w1', 'title': '测试曲', 'status': 'done'}));
+      n.setBrief('夜色里的对唱');
+      n.setGender('f');
+      n.setChannel('ai');
+      expect(await n.submitCast(), isTrue);
+      await n.syncJobs();
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: Scaffold(body: StepLook(workId: 'w1'))),
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('定妆照生成失败'), findsOneWidget,
+          reason: '失败必须出现在这一屏，不是只在状态里');
+      expect(find.textContaining('COMFY_FAILED'), findsWidgets,
+          reason: '错误码要看得见，用户报障时能直接念给我们听');
+      expect(find.textContaining('等待剧组出图'), findsNothing,
+          reason: '已经失败了还挂"等待出图"＝把失败说成排队，就是这次的缺陷本体');
+      final label = find.text('重拍定妆照');
+      expect(label, findsOneWidget, reason: '失败必须给得出路');
+      final btn = find.ancestor(
+          of: label, matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+      expect(btn, findsOneWidget);
+      expect(tester.widget<ButtonStyleButton>(btn).onPressed, isNotNull,
+          reason: '按钮渲染出来却置灰＝给了个按不动的入口，比不给更坏');
     });
   });
 }

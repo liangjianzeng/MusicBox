@@ -384,12 +384,16 @@ class MvWizardNotifier extends StateNotifier<MvWizardState> {
     if (cast) {
       state = state.copyWith(
         castJobState: j.status,
+        // 原因必须落到 castJobError：页面读它，只写 jobNote 的话失败文案会退化成
+        // 「引擎未回报原因」，用户报障时什么都念不出来（V46-⑧ 渲染判词抓到的）。
+        castJobError: reason,
         jobNote: note,
         clearJobNote: note == null,
       );
     } else {
       state = state.copyWith(
         videoJobState: j.status,
+        videoJobError: reason,
         jobNote: note,
         clearJobNote: note == null,
       );
