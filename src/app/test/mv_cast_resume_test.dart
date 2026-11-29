@@ -11,7 +11,6 @@
 // 破坏控制（2026-11-29 补做，实测）：把 lib 两个文件回退到修复前，本文件 5 条里
 // **⑥、⑥b、⑦ 三条红**（+2 −3），还原即全绿 —— 首轮提交消息只写了"⑥⑦ 红"，少报一条，
 // 以这里为准。V51-⑨ 另测：把派发条件里的 changed 摘掉它当场红（+4 −1）。
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:musicbox/core/models.dart';
@@ -51,9 +50,8 @@ class _FakeMvApi extends Fake implements MvApiClient {
       case #createProject:
         lastResume = inv.namedArguments[#resume];
         final named = inv.namedArguments[#character];
-        lastCharacter = named is Map
-            ? Map<String, dynamic>.from(named as Map)
-            : null;
+        lastCharacter =
+            named is Map ? Map<String, dynamic>.from(named) : null;
         return Future<Map>.value({
           'project': projectMap(castImages: candidates),
           if (existing) 'existing': true,
@@ -73,7 +71,9 @@ class _FakeMvApi extends Fake implements MvApiClient {
   }
 }
 
-Future<MvWizardNotifier> mk(WidgetTester tester, _FakeMvApi api,
+/// 私有：返回类型/参数含测试私有的 _FakeMvApi，暴露成公开 API 会被 analyze 判
+/// library_private_types_in_public_api（真被 judged 过一次，别改回公开）。
+Future<MvWizardNotifier> _mk(WidgetTester tester, _FakeMvApi api,
     {String title = '中性 · 候选1'}) async {
   final ws = WsClient(wsUrl: 'ws://127.0.0.1:1/ws', tokenProvider: () => null);
   final container = ProviderContainer(overrides: [
@@ -94,7 +94,7 @@ void main() {
   group('V51 · 续作与角色名', () {
     testWidgets('V51-⑥ 发给服务端的 character 不许把歌名当角色名', (tester) async {
       final api = _FakeMvApi();
-      final n = await mk(tester, api);
+      final n = await _mk(tester, api);
       expect(await n.submitCast(), isTrue);
       final name = (api.lastCharacter ?? const {})['name']?.toString() ?? '';
       expect(name.contains('候选'), isFalse,
@@ -105,7 +105,7 @@ void main() {
 
     testWidgets('V51-⑥b 确认主演必须带显式续作意图（不带＝会被 409 关在步②）', (tester) async {
       final api = _FakeMvApi();
-      final n = await mk(tester, api);
+      final n = await _mk(tester, api);
       expect(await n.submitCast(), isTrue);
       expect(api.lastResume, true,
           reason: '不带 resume 服务端照旧 409（那是 V13-⑩ 钉的幂等），死胡同就还在');
@@ -119,7 +119,7 @@ void main() {
         {'url': 'http://127.0.0.1/c.png', 'score': 0.5},
       ])
         ..existing = true;
-      final n = await mk(tester, api);
+      final n = await _mk(tester, api);
       expect(await n.submitCast(), isTrue,
           reason: '已有项目还被拦在步②＝真机上那条死胡同');
       expect(n.state.step, 2, reason: '必须直接落到定妆步，用户才看得见自己的三张候选');
@@ -138,7 +138,7 @@ void main() {
       ])
         ..existing = true
         ..characterChanged = true;
-      final n = await mk(tester, api);
+      final n = await _mk(tester, api);
       expect(await n.submitCast(), isTrue);
       expect(api.createJobCalls, 1,
           reason: '人换了还不重派＝把上一个性别的脸当定妆照交出去，V49 那类错误换个门回来');
@@ -149,7 +149,7 @@ void main() {
     testWidgets('V51-⑧ 新建（还没有任何候选）必须照旧派一次 cast（不许被我改成不干活）',
         (tester) async {
       final api = _FakeMvApi();
-      final n = await mk(tester, api);
+      final n = await _mk(tester, api);
       expect(await n.submitCast(), isTrue);
       expect(api.createJobCalls, 1, reason: '首次确认主演必须真的发起定妆照任务');
       expect(n.state.castJobId, 'j_new', reason: '要拿到 job 句柄才盯得到终态');
