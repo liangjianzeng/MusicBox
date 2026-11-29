@@ -76,6 +76,19 @@ async function mvProject(ctx, guest, opts) {
 function bypassRows(ctx, userId) {
   return ctx.db.all('SELECT * FROM credit_bypass WHERE user_id=? ORDER BY rowid ASC', userId);
 }
+// 冻结派单（B⑫/B⑬ 专用）：把刚派出去的那一单钉成「已被执行器领走、还没交片」——lease 挂到 2 小时后。
+// 假执行器的 poll 只领 status='queued' 的单，于是它永远抢不到这一单；sweeper 看 lease 未过期也不动它。
+// 为什么必须钉（**只动"派单进行到哪"，一个字都不碰钱**）：假执行器若抢先交片 ——
+//   ① 镜行进 SHOT_DONE ⇒ 同参重放会被"该镜已成片"闸 409（那是 V13/V14 的领地），幂等命中这一支再也走不到；
+//   ② 全镜成片会触发自动合成，往 mv_projects.credits_cost 再累加一笔，把"等于报价"变成"大于报价"。
+// 钉住 = 复现人真的连点两次派单时"第一单还在飞"的样子，同时让这两条判词不靠运气跑绿。
+function freezeDispatch(ctx, jobId) {
+  dbWrite(ctx, "UPDATE jobs SET status='leased', executor_id='v50_pin', lease_expire_at=? WHERE id=?",
+    new Date(Date.now() + 2 * 3600000).toISOString(), jobId);
+}
+function unfreezeDispatch(ctx, jobId) {
+  dbWrite(ctx, "UPDATE jobs SET status='queued', executor_id=NULL, lease_expire_at=NULL WHERE id=?", jobId);
+}
 function auditBypassed(ctx) {
   return ctx.db.all("SELECT * FROM audit WHERE kind='credits_bypassed' ORDER BY rowid ASC");
 }
@@ -451,5 +464,119 @@ describe('V50-B 积分校验=关（缺省）· 一律放行 + 账照记 + 不退
     const led = OFF.db.ledgerRows(g.user.id);
     assert.ok(!led.rows.some((x) => x.reason === 'refund'), '账本里不许出现凭空 refund 行：' + JSON.stringify(led.rows));
     assert.strictEqual(sumDelta(led), 50, 'Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
+  });
+
+  // ——— 2026-11-29 审读补钉（MV 侧 OFF 黑盒，与 B⑪ 的 dsp 侧成对）———
+  // 为什么要这条：`credits_gate.js:151-154` 的 takeRefundSuppression 是**按坐标**取留痕的，
+  // 而 `ORDER BY rowid ASC LIMIT 1` 在同一个 mv_project 上根本分不出人 —— 先后两笔同价放行留痕
+  // 长得一模一样（同 user_id / ref_type='mv_project' / ref_id=项目 / cost=同一报价），谁先落库谁被结清。
+  // 于是"幂等命中 ⇒ 发一笔按坐标的补偿退款"这种写法，**当场既不退钱也不报错、Σdelta 照样平**，
+  // 坏在延后：被误结清的那条是**另一个还活着的 job 的"这钱没扣过、别退"凭证**，它日后定失败时
+  // engine.requeueOrFail 按 job_id 认不到账（engine.js:984）⇒ 照退 ⇒ 凭空造钱。
+  // 所以判词的重心在 (d)：先前那条 job_id 非空的活留痕，在重放之后必须仍然 settled=0；
+  // 再补 (e) 把"延后那天"当场走一遍 —— 让那个 job 真失败一次，钱仍然不许动。
+  it('V50-B⑫ MV 幂等命中：同参 shoot 连发不造钱、不写 refund、不许误结清别人的活凭证', async () => {
+    const g = await OFF.newGuest();
+    await tuneBalance(OFF, g, 50);
+    const { pid, ids } = await mvProject(OFF, g, { grant: 0 });
+    OFF.setMvProject(pid, { status: 'previewed' }); // shoot 前置（stageRank ≥ scripting）
+    const before = (await OFF.credits(g.token)).balance;
+    assert.strictEqual(before, 50, '前置：余额必须调到 50（报价 40 < 余额，故意走"余额够也被放行"那一支），实际 ' + before);
+    const body = { type: 'shoot', params: { shot_id: ids[0] } };
+    const s1 = await OFF.api('POST', '/v1/mv/projects/' + pid + '/jobs', { token: g.token, json: body });
+    assert.strictEqual(s1.status, 202, '前置：首次 shoot 必须 202，实际 ' + s1.status + ' ' + s1.text.slice(0, 240));
+    const jobId = s1.json && s1.json.job_id;
+    assert.ok(jobId, '首次 shoot 必须返回 job_id，实际 ' + s1.text.slice(0, 200));
+    assert.strictEqual(s1.json.credits_charged, 40, '首次派单报价照记 40（src/server/config.js mv.credits.shot），实际 ' + JSON.stringify(s1.json));
+    freezeDispatch(OFF, jobId); // 让第一单停在"在飞"状态（见 freezeDispatch 注释）
+    const s2 = await OFF.api('POST', '/v1/mv/projects/' + pid + '/jobs', { token: g.token, json: body });
+    assert.strictEqual(s2.status, 202, '同参重放也必须 202（既不许"积分不足"也不许 409），实际 ' + s2.status + ' ' + s2.text.slice(0, 240));
+    assert.strictEqual(s2.json.job_id, jobId, '第二次必须命中同一个 job（幂等），实际 ' + jobId + ' vs ' + (s2.json && s2.json.job_id));
+    assert.strictEqual(s2.json.idempotent, true, '重放必须自报 idempotent=true，实际 ' + JSON.stringify(s2.json));
+    // (a) 钱纹丝不动：这一笔压根没真扣 ⇒ 幂等命中若还按坐标发补偿退款，余额就 50→90
+    const after = (await OFF.credits(g.token)).balance;
+    assert.strictEqual(after, 50, '(a) 两次请求前后余额必须一模一样（没扣过的钱退回来就是凭空造钱 50→90），实际 ' + after);
+    // (b) 账本里不许凭空多出 refund 行
+    const led = OFF.db.ledgerRows(g.user.id);
+    assert.ok(!led.error, '白盒读账本失败：' + led.error);
+    assert.strictEqual(led.rows.filter((x) => x.reason === 'refund').length, 0,
+      '(b) 没扣过的钱不许退：账本里 reason=\'refund\' 的行数必须为 0：' + JSON.stringify(led.rows));
+    // (c) 复式记账不变量没破
+    assert.strictEqual(sumDelta(led), 50, '(c) Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
+    // (d) ★ 重点：先前那条活凭证不许被"模糊坐标匹配"结清
+    const charged = bypassRows(OFF, g.user.id).filter((x) => x.scope === 'charge');
+    assert.ok(charged.length >= 1, '(d) 放行的那一笔必须留有扣分留痕：' + JSON.stringify(charged));
+    const live = charged[0]; // rowid ASC：同坐标同价的连排留痕长一模一样，"最早那条"就是别人的活凭证
+    assert.strictEqual(live.settled, 0,
+      '(d)★ 先前那条 job_id 非空的活留痕必须仍 settled=0。它一旦被别人的按坐标退款结清（takeRefundSuppression 的 ORDER BY rowid ASC LIMIT 1），'
+      + '当场什么都不报错、账也平，但这一单日后定失败时按 job_id 认不到账 → 照退 → 凭空造钱：' + JSON.stringify(charged));
+    assert.strictEqual(live.job_id, jobId,
+      '(d) 凭证挂的必须是它自己那一单（被别人的退款顺手结清时，这里通常会同时红）：' + JSON.stringify(live));
+    assert.strictEqual(charged.length, 1,
+      '(d0) 同参重放那一次压根不该再落一条扣分留痕（幂等判定必须在扣费之前）：' + JSON.stringify(charged.map((x) => ({ id: x.id, cost: x.cost, job_id: x.job_id, settled: x.settled }))));
+    assert.strictEqual(live.ref_type, 'mv_project', '(d) 留痕坐标必须是扣费坐标 (mv_project, 项目)：' + JSON.stringify(live));
+    assert.strictEqual(live.ref_id, pid, '(d) 留痕 ref_id 必须是本项目：' + JSON.stringify(live));
+    assert.strictEqual(live.cost, 40, '(d) 留痕要写清本应扣 40：' + JSON.stringify(live));
+    assert.ok(live.job_id, '(d) 放行的那一笔必须当场挂上 job 身份（失败退款认账靠它）：' + JSON.stringify(live));
+    // (e) 把"延后那天"当场走一遍：让这一单真失败（attempts≥3 定失败 + 费用清零 + 退款），钱仍然不许动
+    const stale = OFF.db.all("SELECT id FROM jobs WHERE type='mv_shot' AND status NOT IN ('done','failed','canceled')")
+      .map((x) => x.id).filter((id) => id !== jobId); // 前面用例残留的在飞同型单不许来蹭这 3 次计划失败
+    OFF.executor.planFail({ type: 'mv_shot', code: 'MOCK_ENGINE_ERROR', times: 3, message: 'V50 模拟失败（MV 幂等侧）', exclude: stale });
+    try {
+      unfreezeDispatch(OFF, jobId); // 交还领单权，由真 engine 走完 attempts≥3 → failed
+      const job = await OFF.waitForJob(g.token, jobId, { timeoutMs: 60000 });
+      assert.strictEqual(job.status, 'failed', '前置：连败 3 次后应 failed，实际 ' + job.status);
+      const bal2 = (await OFF.credits(g.token)).balance;
+      assert.strictEqual(bal2, 50,
+        '(e) 这一单从没真扣过 ⇒ 失败退款必须由它自己那条凭证整条抑制：余额必须仍是 50（退了就是 90 = 凭空造钱），实际 ' + bal2);
+      const led2 = OFF.db.ledgerRows(g.user.id);
+      assert.strictEqual(led2.rows.filter((x) => x.reason === 'refund').length, 0,
+        '(e) 定失败之后账本里仍然不许出现 refund 行：' + JSON.stringify(led2.rows));
+      assert.strictEqual(sumDelta(led2), 50, '(e) Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led2));
+      assert.strictEqual(one(OFF, 'SELECT settled FROM credit_bypass WHERE job_id=?', jobId).settled, 1,
+        '(e) 结清必须由 by-job 精确命中（不是被坐标模糊匹配顺手结清）');
+      assert.strictEqual(one(OFF, 'SELECT credits_cost FROM mv_projects WHERE id=?', pid).credits_cost, 40,
+        '(e) 从没花过的钱不许算已花：退款被抑制时 mv_projects.credits_cost 必须仍照记 40（engine.js 的抑制分支在扣减之前 return）');
+    } finally { OFF.executor.failPlan = null; }
+  });
+
+  // 为什么必须钉这一条（2026-11-29 审读）：`mv_projects.credits_cost` 是 MV 侧"本项已花"的唯一真源 ——
+  // `rules/mv_budget.js:24` 的 spent（120% 预算护栏）和 `l2mv/governance.js:293` 的助手熔断**都读它**。
+  // 谁哪天"顺手"在放行分支把它清零（看着挺像道理：没扣钱就不该记花费），后果是两道护栏**同时静默失明**：
+  // 关着时不报错，将来开回来 spent 恒 0 ⇒ 谁都拦不住；而 CONTRACTS.md v5.10.10 承诺的
+  // "以后开回来能比对报价"当场作废（报价没落库，无从比对）。
+  // B③ 只钉了余额 0 那一侧（那侧由 B③ 的 `credits_cost >= 5005` 看着），余额充足这一侧原先无人看守 ——
+  // 而真机 45 积分事故（小米13 cl_3446ea57051cb6fc0260）恰恰发生在余额充足那一侧。
+  it('V50-B⑬ 余额充足侧也照记报价：放行 ⇒ mv_projects.credits_cost 必须等于报价 40（不许被清零）', async () => {
+    const g = await OFF.newGuest();
+    await tuneBalance(OFF, g, 50);
+    const { pid, ids } = await mvProject(OFF, g, { grant: 0 });
+    OFF.setMvProject(pid, { status: 'previewed', budget_credits: 1200, credits_cost: 0, paused: 0 });
+    const QUOTE = 40; // src/server/config.js mv.credits.shot：放行不改报价
+    const s = await OFF.api('POST', '/v1/mv/projects/' + pid + '/jobs', { token: g.token, json: { type: 'shoot', params: { shot_id: ids[0] } } });
+    assert.strictEqual(s.status, 202, '余额充足（50 ≥ 报价 40）时派单必须放行 202，实际 ' + s.status + ' ' + s.text.slice(0, 240));
+    assert.ok(s.json.credits_charged > 0, '前置：报价必须 >0，否则这条判词是空转：' + JSON.stringify(s.json));
+    assert.strictEqual(s.json.credits_charged, QUOTE, '对外照实报"这一单记了 40"（放行不等于少报），实际 ' + JSON.stringify(s.json));
+    freezeDispatch(OFF, s.json.job_id); // 冻住派单，免得自动合成再往 credits_cost 上累加（见 helper 注释）
+    const p = one(OFF, 'SELECT credits_cost,budget_credits,paused,credits_refunded FROM mv_projects WHERE id=?', pid);
+    assert.strictEqual(p.credits_cost, QUOTE,
+      '★ 放行不等于清零：mv_projects.credits_cost 必须等于报价 ' + QUOTE + '。它是 rules/mv_budget.js:24 的 spent 与 '
+      + 'l2mv/governance.js:293 熔断的唯一数据源，被清零 ⇒ 120% 预算护栏与熔断同时静默失明，CONTRACTS.md v5.10.10 的"以后开回来能比对报价"也作废：'
+      + JSON.stringify(p));
+    assert.strictEqual(one(OFF, 'SELECT credits_cost FROM jobs WHERE id=?', s.json.job_id).credits_cost, QUOTE,
+      'jobs.credits_cost 同样必须照记报价（失败退款认账靠它）');
+    assert.strictEqual(p.paused, 0, '关着时不得因预算置 paused=1');
+    assert.strictEqual(p.credits_refunded, 0, '没扣过钱 ⇒ 更不该有"已退"记账');
+    // 钱仍然没动、仍然只有那一条活留痕（放行照记 ≠ 真扣）
+    assert.strictEqual((await OFF.credits(g.token)).balance, 50, '照记报价不等于扣分：余额必须仍是 50');
+    const led = OFF.db.ledgerRows(g.user.id);
+    assert.ok(!led.rows.some((x) => x.reason === 'gen' || x.reason === 'mv_shot' || x.reason === 'refund'),
+      '报价只落 jobs/mv_projects，不许写进 credit_ledger：' + JSON.stringify(led.rows));
+    assert.strictEqual(sumDelta(led), 50, 'Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
+    const charged = bypassRows(OFF, g.user.id).filter((x) => x.scope === 'charge');
+    assert.strictEqual(charged.length, 1, '放行必须逐条留痕：' + JSON.stringify(charged));
+    assert.strictEqual(charged[0].cost, QUOTE, '留痕里的"本应扣"必须等于报价：' + JSON.stringify(charged[0]));
+    assert.strictEqual(charged[0].balance, 50, '留痕要写清判定时余额（余额够也被放行这件事本身要留证）：' + JSON.stringify(charged[0]));
+    assert.strictEqual(charged[0].settled, 0, 'job 还活着时 settled 必须为 0：' + JSON.stringify(charged[0]));
   });
 });

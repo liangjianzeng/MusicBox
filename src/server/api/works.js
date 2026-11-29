@@ -476,6 +476,7 @@ function dsp(ctx) {
   // 开关开着时 dspBypassId 恒为 null ⇒ 走 else，与今天逐字节一致。
   if (!r.idempotent) { if (dspBypassId) CG.linkJob(dspBypassId, r.job.id); }
   else if (dspBypassId) { CG.release(dspBypassId, 'dsp 幂等命中：未生出 job，补偿退款整条跳过'); }
+  // TODO(立票另修)：本行退款坐标是 ref_type='dsp'/ref_id='work'（第 5 个实参 w.id 还错落到 opts 位上），与 contract/routes.json:763 §4 写的「幂等命中退款（ref_type='work'）」不符 —— 本次为守"开侧账本零漂字节"未改。
   else { credits.refund(user.id, AC.credits().dsp, 'dsp', 'work', w.id); }
   return { status: 202, body: { job_id: r.job.id } };
 }
