@@ -351,17 +351,31 @@ class _UploadBody extends StatelessWidget {
           children: [
             Expanded(
               child: OutlinedButton.icon(
+                // 卡片在半屏列里，默认 padding 会把 icon+文字挤出 0.7px：
+                // debug 下直接抛 RenderFlex overflow，等于这块状态永远测不了。
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
                 onPressed: picking ? null : () => onPick(ImageSource.camera),
                 icon: Icon(Icons.photo_camera_outlined, size: 16),
-                label: Text('拍照', style: TextStyle(fontSize: 12)),
+                label: const Text('拍照', style: TextStyle(fontSize: 12)),
               ),
             ),
-            SizedBox(width: 6),
+            const SizedBox(width: 6),
             Expanded(
               child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
                 onPressed: picking ? null : () => onPick(ImageSource.gallery),
                 icon: Icon(Icons.photo_library_outlined, size: 16),
-                label: Text('相册', style: TextStyle(fontSize: 12)),
+                label: const Text('相册', style: TextStyle(fontSize: 12)),
               ),
             ),
           ],

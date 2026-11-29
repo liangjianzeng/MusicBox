@@ -104,4 +104,25 @@ void main() {
     expect(container.read(mvWizardProvider(null)).workId, 'w_song_1',
         reason: '单选圈是卡片上最显眼的可点暗示，点了不生效最伤');
   });
+
+  testWidgets('V47-④ 点歌卡空白边距也要能选中（卡面任何位置都得能点）', (tester) async {
+    tester.view.physicalSize = phone;
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final container = makeContainer();
+    await tester.pumpWidget(_host(container));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final ink = find.ancestor(
+        of: find.text('夜色候选'),
+        matching: find.byWidgetPredicate((w) => w is InkWell));
+    expect(ink, findsOneWidget);
+    final r = tester.getRect(ink.first);
+    await tester.tapAt(Offset(r.left + 6, r.top + 6)); // 纯 padding，不在任何字上
+    await tester.pump();
+    expect(container.read(mvWizardProvider(null)).workId, 'w_song_1',
+        reason: '卡面边距是死区＝用户随手一点就"没反应"');
+  });
 }
