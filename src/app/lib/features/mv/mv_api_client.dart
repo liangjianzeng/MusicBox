@@ -71,11 +71,17 @@ class MvApiClient {
     required String workId,
     String? brief,
     required Map<String, dynamic> character,
+    // 具名参数而不是塞死在 body 里：这样判词能真的断言"确认主演时带了续作意图"，
+    // 而不是只能测一个看不见的内部字典。
+    bool resume = false,
   }) async {
     final body = <String, dynamic>{
       'work_id': workId,
       if (brief != null && brief.trim().isNotEmpty) 'brief': brief.trim(),
       'character': character,
+      // 显式续作：同 work 已有在制片项时把项目还给我继续（真机死胡同修复）。
+      // 不带这个字段服务端照旧 409（V13-⑩ 钉着幂等），所以这里是明说意图，不是绕契约。
+      if (resume) 'resume': true,
     };
     final d = await _call(() => _api.http.post('/v1/mv/projects', data: body));
     return (d as Map?) ?? const {};

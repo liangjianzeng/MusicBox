@@ -304,26 +304,52 @@ class MvWizardNotifier extends StateNotifier<MvWizardState> {
       final m = await _api.createProject(
         workId: state.workId!,
         brief: state.brief,
+        resume: true, // 重进同一首歌＝续作，不许再被 409 关在步②
         character: {
           'gender': state.gender,
           'source': state.channel,
           if (imageId != null && imageId.isNotEmpty) 'image_id': imageId,
-          if (state.work != null) 'name': state.work!.title,
+          // 曾经这里是 'name': state.work!.title —— 把歌名当角色名。名字是身份不是长相，
+          // 服务端会把它拼进定妆画面提示词，真机两轮都把「中选 · 候选1」烧成候选照左上角的
+          // 字幕。服务端缺省会落「女主角/男主角」，要起名由用户在定妆步自己起。
         },
       );
       final project = MvProject.fromMap((m['project'] as Map?) ?? m);
       if (project.id.isEmpty) {
         throw ApiException(code: 'INTERNAL', message: '项目创建异常，请重试');
       }
+      // 续作：服务端对同 work 的在制片项不再 409，而是把项目原样还回来（existing:true）。
+      // 这时若已有定妆照且这个人没变，**直接跳定妆接着挑，一次都不许多派** —— 再派一组＝白烧
+      // 10⚡ 与引擎；反之身份/通道/创意变了（character_changed）或一张都没有，旧候选不作数，重拍。
+      final existing = m['existing'] == true;
+      final changed = m['character_changed'] == true;
       state = state.copyWith(submitting: false, project: project, step: 2);
-      // 派发定妆照任务（失败不吞：如实记录 jobNote，并**记下 job 句柄盯到终态**）
-      await _dispatchCastImage(project.id);
+      if (!existing || changed || !await _hasCastImages(project.id)) {
+        // 派发定妆照任务（失败不吞：如实记录 jobNote，并**记下 job 句柄盯到终态**）
+        await _dispatchCastImage(project.id);
+      } else {
+        state = state.copyWith(clearJobNote: true);
+      }
       return true;
     } on ApiException catch (e) {
       state = state.copyWith(submitting: false, submitError: e.zh);
       return false;
     } catch (_) {
       state = state.copyWith(submitting: false, submitError: '提交失败，请稍后重试');
+      return false;
+    }
+  }
+
+  /// 这个项目是否已经有一组定妆照候选（续作时据此决定要不要重拍）。
+  /// 查询失败按"没有"处理：宁可多拍一组，也不要让用户对着三张空白候选干瞪眼。
+  Future<bool> _hasCastImages(String projectId) async {
+    try {
+      final d = await _api.project(projectId);
+      for (final c in (d['characters'] as List? ?? const [])) {
+        if (c is Map && (c['cast_images'] as List? ?? const []).isNotEmpty) return true;
+      }
+      return false;
+    } catch (_) {
       return false;
     }
   }

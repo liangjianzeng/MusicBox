@@ -155,6 +155,46 @@ function createProject(ctx) {
   const ch = (b.character && typeof b.character === 'object') ? b.character : {};
   if (!['m', 'f'].includes(ch.gender)) throw new U.ApiError('BAD_REQUEST', 'character.gender 仅支持 m 或 f');
   if (!['upload', 'ai'].includes(ch.source)) throw new U.ApiError('BAD_REQUEST', 'character.source 仅支持 upload 或 ai');
+  // 三层净化之首（ADR-MV-8/v2.15）：建项目即净化，杜绝脏词入库后从任何读面（列表/详情/WSS）外泄
+  const brief = lex.sanitize(String(b.brief || '').trim()).slice(0, 2000);
+  if (brief) rules.moderateFields([brief]);
+  // 同 work 已有在制片项 → **把那个项目原样还给调用方继续**（200 + existing:true），不再 409 关门。
+  // 真机（小米13 · 2026-11-29）：MV 本就是"一个作品一个在制片项"，可上一版只抛「该作品已有进行中的
+  // MV 项目，请先取消或完成它」，而步②这一屏既没有取消、也没有进入已有项目的入口 —— 用户点「新 MV」
+  // 重进同一首歌就当场卡死。续作时若用户改了性别/通道/创意，据实更新角色并回 character_changed，
+  // 让 App 明白"旧的三张定妆照已经不是这个人了"，该重拍而不是接着用。
+  // 放在 upload 校验之前：续作不该被逼着重传一次人像（image_id 缺省即维持原人像）。
+  const dup = store.get("SELECT * FROM mv_projects WHERE work_id=? AND status NOT IN ('failed','canceled')", workId);
+  if (dup) {
+    // 契约另一侧不许被我悄悄放宽：V13-⑩ 钉着「同 work 重复建项目 409」。所以续作必须是**显式**
+    // 的（body.resume=true，App 的「确认主演」才会带），不带就照旧 409 —— 幂等纪律原样成立。
+    const resume = b.resume === true || b.resume === 'true';
+    if (!resume) throw new U.ApiError('BAD_REQUEST', '该作品已有进行中的 MV 项目，请先取消或完成它', 409);
+    if (dup.user_id !== user.id) throw new U.ApiError('NOT_FOUND', '作品不存在'); // 不吐别人的形状
+    const cur = mainCharacter(dup.id);
+    const sets = []; const args = []; let changed = false;
+    if (cur && cur.gender !== ch.gender) { sets.push('gender=?'); args.push(ch.gender); changed = true; }
+    if (ch.source === 'upload' && String(ch.image_id || '').trim()) {
+      const up = store.get('SELECT * FROM uploads WHERE id=?', String(ch.image_id).trim());
+      if (up && up.user_id === user.id && up.kind === 'mv_portrait') {
+        if (!cur || cur.source !== 'upload' || cur.portrait_upload !== up.id) changed = true;
+        sets.push('source=?', 'portrait_upload=?'); args.push('upload', up.id);
+      }
+    }
+    if (sets.length && cur) { args.push(cur.id); store.run('UPDATE mv_characters SET ' + sets.join(',') + ' WHERE id=?', ...args); }
+    if (brief && brief !== (dup.brief || '')) {
+      changed = true; // 一句话创意是定妆画面描述的唯一来源，改了就得重拍
+      store.run('UPDATE mv_projects SET brief=?, updated_at=? WHERE id=?', brief, U.nowIso(), dup.id);
+    }
+    store.log('mv.project.resume', { user_id: user.id, project_id: dup.id, work_id: workId, character_changed: changed });
+    return {
+      status: 200,
+      body: {
+        project: projectShape(store.get('SELECT * FROM mv_projects WHERE id=?', dup.id)),
+        existing: true, character_changed: changed,
+      },
+    };
+  }
   let uploadRow = null;
   if (ch.source === 'upload') {
     const imageId = String(ch.image_id || '').trim();
@@ -162,11 +202,6 @@ function createProject(ctx) {
     uploadRow = store.get('SELECT * FROM uploads WHERE id=?', imageId);
     if (!uploadRow || uploadRow.user_id !== user.id || uploadRow.kind !== 'mv_portrait') throw new U.ApiError('NOT_FOUND', '人像不存在或已过期，请重新上传');
   }
-  // 三层净化之首（ADR-MV-8/v2.15）：建项目即净化，杜绝脏词入库后从任何读面（列表/详情/WSS）外泄
-  const brief = lex.sanitize(String(b.brief || '').trim()).slice(0, 2000);
-  if (brief) rules.moderateFields([brief]);
-  const dup = store.get("SELECT id FROM mv_projects WHERE work_id=? AND status NOT IN ('failed','canceled')", workId);
-  if (dup) throw new U.ApiError('BAD_REQUEST', '该作品已有进行中的 MV 项目，请先取消或完成它', 409);
   // 上传角色图后默认走「方案一」（i2v_first_frame）；非法/缺省一律回退默认，不动默认分支
   const castMethod = resolveCastMethod(b.cast_method || (ch.cast_method || ''));
   const id = U.uid('mvp_');
@@ -529,6 +564,15 @@ function activeOrRecent(idemKey) {
 function idemOf(user, project, type, extra) {
   return 'mvj_' + U.hash12([user.id, project.id, type, project.script_ver == null ? 1 : project.script_ver, U.jstr(extra || null)].join('|'));
 }
+// 定妆画面的描述只许写「看起来是什么样」。**角色名不许进来**：名字是身份不是长相。
+// 上一版把 [brief, ch.name] 拼进 PROMPT，而 App 把歌名当角色名发了上来（mv_state.dart 曾
+// 'name': work.title），真机两轮都把「中选 · 候选1」烧成定妆照左上角的字幕 —— h3-image-broll
+// 的 no text/no caption/no watermark 根本拦不住这种"把文字当内容画"。brief 才是用户说的画面。
+function castVisualDesc(brief, fallback) {
+  const s = lex.sanitize(String(brief || '').trim());
+  return s || fallback;
+}
+
 function mainCharacter(projectId) {
   return store.get('SELECT * FROM mv_characters WHERE project_id=? ORDER BY rowid ASC', projectId);
 }
@@ -715,7 +759,7 @@ async function mvJobs(ctx) {
     const method = resolveCastMethod((params && params.cast_method) || ch.cast_method);
     const portraitPath = ch.portrait_upload ? (store.get('SELECT path FROM uploads WHERE id=?', ch.portrait_upload) || {}).path || null : null;
     if (!portraitPath) throw new U.ApiError('BAD_REQUEST', '角色缺少上传人像（portrait），请先 POST /v1/mv/image 上传');
-    const desc = lex.sanitize([p.brief, ch.name].filter(Boolean).join('，') || '自然光半身棚拍，多角度自然转头与表情');
+    const desc = castVisualDesc(p.brief, '自然光半身棚拍，多角度自然转头与表情');
     if (method === 'h3_image_cast') {
       return chargeThenEnqueue(user, p, {
         jobType: 'mv_cast_image', cost: MV.credits.cast_image, reason: 'mv_cast_image',
@@ -736,7 +780,7 @@ async function mvJobs(ctx) {
       jobType: 'mv_cast_image', cost: MV.credits.cast_image, reason: 'mv_cast_image',
       payload: {
         project_id: p.id, character_id: ch.id, gender: ch.gender,
-        desc: lex.sanitize([p.brief, ch.name].filter(Boolean).join('，') || '自然光半身棚拍'),
+        desc: castVisualDesc(p.brief, '自然光半身棚拍'),
         portrait_path: ch.portrait_upload ? (store.get('SELECT path FROM uploads WHERE id=?', ch.portrait_upload) || {}).path || null : null,
         anchor_refs: [], seed: U.randInt(900000) + 1000,
       },
@@ -1193,7 +1237,7 @@ function ticketDeny(ctx) {
 }
 
 module.exports = {
-  projectShape, characterShape, shotShape, mvShape,
+  projectShape, characterShape, shotShape, mvShape, castVisualDesc,
   applyAssistantTool, executeTicketAction, // wave-3：facade 延迟加载调用（避免循环依赖）
   routes: [
     { m: 'POST', p: '/v1/mv/projects', h: createProject },
