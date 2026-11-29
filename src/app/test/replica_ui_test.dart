@@ -139,6 +139,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('从曲库选'), findsOneWidget);
+    expect(find.text('上传音频文件'), findsOneWidget,
+        reason: 'v5.7.3 三来源：曲库/上传/搜歌名 —— 上传是端侧必达通道');
     expect(find.text('搜歌名'), findsOneWidget);
     expect(find.textContaining('只学风格，不学身份'), findsOneWidget,
         reason: '声纹红线的话术必须先于用户动作出现');
@@ -149,6 +151,11 @@ void main() {
             RegExp(r'从曲库选：用你自己的作品做风格参考')),
         findsOneWidget,
         reason: '关键交互件必须能被语义命中（可测性=无障碍）');
+    expect(
+        find.bySemanticsLabel(
+            RegExp(r'上传音频文件：手机里的歌曲做参考')),
+        findsOneWidget,
+        reason: '上传卡的语义标签必须说清格式与 72h 删除承诺');
     expect(
         find.bySemanticsLabel(
             RegExp(r'搜歌名：按公开资料归纳风格特征')),

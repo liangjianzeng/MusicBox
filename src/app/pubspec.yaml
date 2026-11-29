@@ -35,6 +35,7 @@ dependencies:
   # 这份是同一作者 v0.1.5 的 MIT 源码，SDK 约束 >=3.6.0。UI 文案只说「在线朗读」。
   edge_tts:
     path: third_party/edge_tts
+  file_picker: ^11.0.3
 
 dev_dependencies:
   flutter_test:

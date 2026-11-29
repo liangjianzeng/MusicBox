@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/api_client.dart';
 import '../../core/models.dart';
+import '../agent/tools/knowledge_web_search_tool.dart';
 import '../../core/state.dart';
 import '../../shared/widgets/primary_button.dart';
 import 'creation_ui.dart';
@@ -42,6 +44,19 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   int _pollTries = 0;
   ReplicaProfile? _profile;
   String? _intentId;
+  WebSearchOutcome? _searchOutcome;
+
+  // —— 端侧搜索网关（2026-11-29 移植自智能体 `knowledge.web_search` 端侧工具）——
+  // 与伴创**同一份服务端唯一实现**（core/websearch.js v5.5.4-6，agent/tools 里的
+  // remoteWebSearchGateway 同款接线）：只发检索词、不带任何标识；命中结果作为
+  // **不可信外部摘要**原样展示给用户，归纳仍由服务端 analyze 完成（同词 5min 缓存命中）。
+  late final WebSearchGateway _webSearch = remoteWebSearchGateway(
+    post: (path, body) async {
+      final api = ref.read(apiClientProvider);
+      return Map<String, dynamic>.from(
+          await api.send(() => api.http.post(path, data: body)) as Map);
+    },
+  );
 
   @override
   void initState() {
@@ -96,7 +111,52 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     }
   }
 
-  // —— 来源②：联网搜歌名（web 源同步归纳；服务端只搜文字，永不下载音频）——
+  // —— 来源②：本地上传（v5.7.3 的端侧通道；服务端魔数+sha256+72h TTL）——
+  // 端侧只管选文件和体积预警，格式/魔数/时长校验都在服务端 —— 同一规则不写两份。
+  Future<void> _analyzeUpload() async {
+    setState(() {
+      _error = null;
+      _busy = true;
+    });
+    try {
+      final picked = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['mp3', 'wav', 'm4a'],
+        withData: false,
+      );
+      if (!mounted) return;
+      final file = picked?.files.single;
+      if (file == null || file.path == null) {
+        setState(() => _busy = false);
+        return;
+      }
+      // 20MB 端侧预检：与服务端 upload.replicaMaxMb 同值，超限先说人话再拦
+      if (file.size > 20 * 1024 * 1024) {
+        setState(() {
+          _busy = false;
+          _error = '文件 ${(file.size / 1048576).toStringAsFixed(0)}MB 超过了 20MB 上限，换个小一点的音乐文件';
+        });
+        return;
+      }
+      final name =
+          (file.name.isNotEmpty ? file.name : '参考曲').replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '');
+      final uploadId = await ref
+          .read(apiClientProvider)
+          .replicaUpload(file.path!, filename: file.name);
+      if (!mounted) return;
+      // 传完立刻交给服务端校验；魔数/时长不符会以 BAD_REQUEST 人话回落到这里
+      final resp = await ref
+          .read(apiClientProvider)
+          .replicaAnalyze(kind: 'upload', ref: uploadId, title: name);
+      _startPolling('${resp['job_id']}');
+    } on IOException catch (e) {
+      _fail('读不到这个文件：$e');
+    } catch (e) {
+      _fail(e.toString());
+    }
+  }
+
+  // —— 来源③：联网搜歌名 —— 端侧检索（与伴创同一通道，命中**原样可见**）→ 服务端归纳 ——
   Future<void> _analyzeWeb() async {
     final q = _queryCtrl.text.trim();
     if (q.isEmpty) {
@@ -106,8 +166,19 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     setState(() {
       _error = null;
       _busy = true;
+      _searchOutcome = null;
     });
     try {
+      // ① 端侧检索：`knowledge.web_search` 同款端点；ok=false = 没源（没搜）≠ 没结果，
+      //    两种状态分开说（端侧工具的三条红线照抄，不另立口径）
+      final outcome = await _webSearch(WebSearchQuery(keyword: q, maxResults: 6));
+      if (!mounted) return;
+      setState(() => _searchOutcome = outcome);
+      if (!outcome.ok) {
+        _fail(outcome.reason.isEmpty ? '当前没有可用的联网检索源' : outcome.reason);
+        return;
+      }
+      // ② 归纳：analyze 服务端同词检索（5min queryHash 缓存）→ 同一批命中 → 词表封闭谱
       final resp = await ref
           .read(apiClientProvider)
           .replicaAnalyze(kind: 'web', query: q, title: q);
@@ -121,7 +192,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
         });
         return;
       }
-      // ok:false：无源 / 没搜到 / 歌手名拦截 —— reason 都是人话，原样给出路
+      // ok:false：没搜到 / 歌手名拦截 —— reason 是服务端人话，原样给出路（命中列表保留在页上）
       _fail('${resp['reason'] ?? '这次没能归纳出可用的风格特征'}');
     } catch (e) {
       _fail(e.toString());
@@ -248,7 +319,8 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
                     const Padding(
                       padding: EdgeInsets.all(20),
                       child: Text(
-                          '曲库还是空的 —— 先用别的档位写一首，或者用下面的「搜歌名」分析喜欢的歌。',
+                          '曲库还是空的 —— 关掉这个弹层，用「上传音频文件」或「搜歌名」'
+                          '分析你喜欢的歌；也可以先用别的档位写一首，再来当参考。',
                           style: TextStyle(
                               color: CreationPalette.muted, height: 1.5)),
                     )
@@ -297,12 +369,18 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
         'converge' => IntentFlowPanel(
             intentId: _intentId!,
             easy: false,
+            // 复刻壳的 converge 阶段**只有这一个面板**（create_page 给的是固定高度 Expanded）：
+            // 默认 stickyActions=false 的纯 Column 无自滚动，题多时 Q3/确认条会被底部助手条盖死
+            //（2026-11-29 真机实录）—— true = 整高 + 题区自滚动 + 操作条钉底。
+            stickyActions: true,
           ),
         _ => _SourceView(
             queryCtrl: _queryCtrl,
             busy: _busy,
             error: _error,
+            searchOutcome: _searchOutcome,
             onPickLibrary: _pickFromLibrary,
+            onUpload: _analyzeUpload,
             onSearch: _analyzeWeb,
           ),
       },
@@ -316,14 +394,18 @@ class _SourceView extends StatelessWidget {
     required this.queryCtrl,
     required this.busy,
     required this.error,
+    required this.searchOutcome,
     required this.onPickLibrary,
+    required this.onUpload,
     required this.onSearch,
   });
 
   final TextEditingController queryCtrl;
   final bool busy;
   final String? error;
+  final WebSearchOutcome? searchOutcome;
   final VoidCallback onPickLibrary;
+  final VoidCallback onUpload;
   final VoidCallback onSearch;
 
   @override
@@ -339,6 +421,15 @@ class _SourceView extends StatelessWidget {
           subtitle: '用你自己的作品做风格参考，分析最快最准',
           enabled: !busy,
           onTap: onPickLibrary,
+        ),
+        const SizedBox(height: 10),
+        _SourceCard(
+          icon: Icons.upload_file_rounded,
+          color: CreationPalette.green,
+          title: '上传音频文件',
+          subtitle: '手机里的歌曲做参考（mp3/wav/m4a ≤20MB，72 小时后自动删除）',
+          enabled: !busy,
+          onTap: onUpload,
         ),
         const SizedBox(height: 10),
         _SourceCard(
@@ -359,6 +450,51 @@ class _SourceView extends StatelessWidget {
               hint: '歌名或一句话描述，例如：90 年代的 city pop'),
           onSubmitted: (_) => onSearch(),
         ),
+        // —— 联网检索命中（端侧 `knowledge.web_search` 同一通道，原样展示）——
+        // v5.5.4/5.5.6 端侧镜像：ok=false（没搜）≠ 空结果；摘要属**不可信外部内容**，只作参考。
+        if (searchOutcome != null) ...[
+          const SizedBox(height: 14),
+          CreationSectionLabel(searchOutcome!.ok
+              ? '联网检索 · 公开资料命中 ${searchOutcome!.results.length} 条'
+              : '联网检索 · 没搜成'),
+          for (final hit in searchOutcome!.results.take(6))
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: CreationPalette.field,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: CreationPalette.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(hit.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: CreationPalette.text, fontSize: 12.5)),
+                  if (hit.snippet.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(hit.snippet,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: CreationPalette.muted,
+                            fontSize: 11.5,
+                            height: 1.4)),
+                  ],
+                ],
+              ),
+            ),
+          if (searchOutcome!.ok && busy)
+            const Padding(
+              padding: EdgeInsets.only(top: 2),
+              child: Text('正在按命中的公开资料归纳风格…',
+                  style:
+                      TextStyle(color: CreationPalette.faint, fontSize: 11.5)),
+            ),
+        ],
         if (error != null) ...[
           const SizedBox(height: 12),
           Container(
