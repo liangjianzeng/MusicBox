@@ -162,6 +162,20 @@ describe('V50-A 积分校验=开（MB_CREDITS_ENFORCED=1）· 行为不得漂一
   it('V50-A⑥ 开着时启动日志自证『积分校验=开』', async () => {
     assert.match(ON_BOOT_LOG, /\[credits\] 积分校验=开/, '启动日志必须显式打出当前是"开"（不许偷偷运行），日志快照：' + ON_BOOT_LOG.slice(-400));
   });
+
+  // 与 V50-B⑨ 成对：同一前置（余额 50、报价 45）、同一动作，两侧唯一的差别就是"扣不扣"。
+  // B⑨ 红 = 关着还在扣钱（2026-11-29 小米13 真机抓到的 45 积分事故）；这条红 = 开关把真扣改漂了。
+  it('V50-A⑦ 余额充足照旧真扣（与 B⑨ 成对）：50→5、-45 落账、零留痕', async () => {
+    const g = await ON.newGuest();
+    await tuneBalance(ON, g, 50);
+    const r = await ON.generate(g.token, { mode: 'simple', prompt: H.uniq('v50a7'), sec: 15, count: 3 });
+    assert.strictEqual(r.status, 202, '余额够时必须 202，实际 ' + r.status + ' ' + r.text.slice(0, 200));
+    assert.strictEqual(r.json.credits_charged, 45, 'credits_charged 照报 45，实际 ' + r.json.credits_charged);
+    assert.strictEqual((await ON.credits(g.token)).balance, 5, '开着时余额必须真扣 50-45=5，实际 ' + (await ON.credits(g.token)).balance);
+    const led = ON.db.ledgerRows(g.user.id);
+    assert.ok(led.rows.some((x) => x.reason === 'gen' && x.delta === -45), '必须有 -45 的 gen 扣分账：' + JSON.stringify(led.rows));
+    assert.strictEqual(bypassRows(ON, g.user.id).length, 0, '开着时一律不许有放行留痕：' + JSON.stringify(bypassRows(ON, g.user.id)));
+  });
 });
 
 // ————————————————————————————— 关（缺省）：不拦，但账照记 —————————————————————————————
@@ -349,5 +363,93 @@ describe('V50-B 积分校验=关（缺省）· 一律放行 + 账照记 + 不退
     const bad = OFF.db.all("SELECT * FROM audit WHERE kind='credit.invariant_violation'");
     assert.strictEqual(bad.length, 0, '不得出现账本不变量破损告警：' + JSON.stringify(bad.map((x) => x.obj)));
     assert.ok(bypassRows(OFF, g.user.id).length >= 3, '每一笔被放行的都要能数出来');
+  });
+
+  // ——— 2026-11-29 真机取证补钉（小米13 · cl_3446ea57051cb6fc0260）———
+  // B②/B⑧ 的前置都是**余额 0**，正好落在 `bal < cost` 那一支，闸门被问到了；
+  // 而真机上游客 50→5 这一笔余额**够**，闸门零参与 → 45 被真扣。"余额够"这一支今天无人看守，
+  // 所以这两条判词在修复前必须是红的（先证明抓得到 bug，再修）。
+  it('V50-B⑨ 余额充足也不扣分：50 报价 45 → 走完仍 50、无 -45 行、留痕 1 行、credits_cost 照记 45', async () => {
+    const g = await OFF.newGuest();
+    await tuneBalance(OFF, g, 50);
+    const before = (await OFF.credits(g.token)).balance;
+    assert.strictEqual(before, 50, '前置：余额必须调到 50（报价 45 < 余额，故意走"余额够"那一支），实际 ' + before);
+    const r = await OFF.generate(g.token, { mode: 'simple', prompt: H.uniq('v50b9'), sec: 15, count: 3 });
+    assert.strictEqual(r.status, 202, '余额够时也必须放行，实际 ' + r.status + ' ' + r.text.slice(0, 200));
+    const jobId = r.json && r.json.job_id;
+    assert.ok(jobId, '必须返回 job_id，实际 ' + r.text.slice(0, 200));
+    // ① 钱不许动：这一笔压根不该扣
+    const after = (await OFF.credits(g.token)).balance;
+    assert.strictEqual(after, 50, '开关关着 ⇒ 这一笔不扣：余额必须仍是 50（真机事故是 50→5），实际 ' + after);
+    assert.strictEqual((await OFF.credits(g.token)).daily_used, 0, '"今日已用"必须仍是 0（没扣过的钱不许算已用），实际 ' + (await OFF.credits(g.token)).daily_used);
+    // ② 账本里不许凭空多出这一笔扣分
+    const led = OFF.db.ledgerRows(g.user.id);
+    assert.ok(!led.error, '白盒读账本失败：' + led.error);
+    assert.ok(!led.rows.some((x) => x.reason === 'gen' && x.delta === -45),
+      '余额够也不许写 -45 的扣分账（真机事故就是这么来的）：' + JSON.stringify(led.rows));
+    assert.strictEqual(sumDelta(led), 50, 'Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
+    // ③ 报价照记：不扣 ≠ 不记（以后开回来没法比对）
+    assert.strictEqual(r.json.credits_charged, 45, '对外照实报"这一单记了 45"，实际 ' + JSON.stringify(r.json));
+    const job = one(OFF, 'SELECT credits_cost,status FROM jobs WHERE id=?', jobId);
+    assert.strictEqual(job.credits_cost, 45, 'jobs.credits_cost 必须照记报价 45（不许因开关少记/清零）：' + JSON.stringify(job));
+    // ④ 逐条留痕：每一笔被放行的扣分都要数得出来，且当场就挂上 job 身份（失败退款认账靠它）
+    const bp = bypassRows(OFF, g.user.id);
+    assert.strictEqual(bp.length, 1, '余额够的那一笔同样必须落 credit_bypass 一行，实际 ' + JSON.stringify(bp));
+    const row = bp[0];
+    assert.strictEqual(row.scope, 'charge', 'scope 必须是 charge，实际 ' + row.scope);
+    assert.strictEqual(row.cost, 45, '留痕要写清本应扣多少，实际 ' + row.cost);
+    assert.strictEqual(row.balance, 50, '留痕要写清判定时余额（余额够也被放行这件事本身要留证），实际 ' + row.balance);
+    assert.strictEqual(row.action, 'gen', '留痕要带业务动作，实际 ' + row.action);
+    assert.strictEqual(row.ref_type, 'gen', '留痕要带退款配对坐标 ref_type，实际 ' + row.ref_type);
+    assert.ok(/creditsEnforced|MB_CREDITS_ENFORCED/.test(row.enforced_by || ''), '留痕要写明判据来源，实际 ' + row.enforced_by);
+    assert.strictEqual(row.job_id, jobId, '放行的那一笔必须当场挂上 job 身份（engine 失败退款认账靠它）：' + JSON.stringify(row));
+    assert.strictEqual(row.settled, 0, 'job 还活着时 settled 必须为 0，实际 ' + row.settled);
+  });
+
+  it('V50-B⑩ 派单成功→job 失败（余额充足侧）：余额不动、不凭空 refund、settled=1', async () => {
+    const g = await OFF.newGuest();
+    await tuneBalance(OFF, g, 50);
+    const stale = OFF.db.all("SELECT id FROM jobs WHERE type='music' AND status NOT IN ('done','failed','canceled')").map((x) => x.id);
+    OFF.executor.planFail({ type: 'music', code: 'MOCK_ENGINE_ERROR', times: 3, message: 'V50 模拟失败（余额充足侧）', exclude: stale });
+    try {
+      const r = await OFF.generate(g.token, { mode: 'simple', prompt: H.uniq('v50b10'), sec: 15, count: 1 });
+      assert.strictEqual(r.status, 202, '前置：余额 50 派单 15 必须放行，实际 ' + r.status + ' ' + r.text.slice(0, 200));
+      const jobId = r.json.job_id;
+      assert.strictEqual((await OFF.credits(g.token)).balance, 50, '前置：派单后余额仍 50（这一笔不该扣），实际 ' + (await OFF.credits(g.token)).balance);
+      const bp = bypassRows(OFF, g.user.id).filter((x) => x.job_id === jobId);
+      assert.strictEqual(bp.length, 1, '放行的那一笔必须已挂上 job 身份，否则失败退款认不到账（就是本次查出的连锁 bug）：'
+        + JSON.stringify(bypassRows(OFF, g.user.id)));
+      assert.strictEqual(one(OFF, 'SELECT credits_cost FROM jobs WHERE id=?', jobId).credits_cost, 15, '报价照记 15');
+      const job = await OFF.waitForJob(g.token, jobId, { timeoutMs: 60000 });
+      assert.strictEqual(job.status, 'failed', '连败 3 次后应 failed，实际 ' + job.status);
+      const bal = (await OFF.credits(g.token)).balance;
+      assert.strictEqual(bal, 50, '从没扣过的钱不许退回来：余额必须仍是 50（退了就成 65 = 凭空造钱），实际 ' + bal);
+      const led = OFF.db.ledgerRows(g.user.id);
+      assert.ok(!led.rows.some((x) => x.reason === 'refund'), '账本里不许出现凭空 refund 行：' + JSON.stringify(led.rows));
+      assert.strictEqual(sumDelta(led), 50, 'Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
+      assert.strictEqual(one(OFF, 'SELECT settled FROM credit_bypass WHERE job_id=?', jobId).settled, 1, '留痕必须标记为已结清');
+      assert.strictEqual(one(OFF, 'SELECT credits_cost FROM jobs WHERE id=?', jobId).credits_cost, 0, 'credits_cost 的 CAS 清零照做（收口不变）');
+    } finally { OFF.executor.failPlan = null; }
+  });
+
+  // dsp 落点（works.js）的补偿退款与扣分**不在同一坐标**（charge 写 (work, w.id)，refund 写 (dsp, 'work')），
+  // 所以 CG.takeRefundSuppression 的按坐标认账在这里天然认不出来 —— 开关一关，"幂等命中 → 退款"就凭空造钱。
+  // 修复前 charge 只在余额不足时放行，这条洞只咬穷人；本次改动把放行面扩到所有人，必须一起堵上。
+  it('V50-B⑪ dsp 幂等命中：没扣过的钱不许退（余额必须纹丝不动）', async () => {
+    const g = await OFF.newGuest();
+    await tuneBalance(OFF, g, 50);
+    const workId = OFF.seedWork(g.user.id);
+    dbWrite(OFF, 'UPDATE works SET audio_master=? WHERE id=?', '2026-11/v50_master.wav', workId);
+    const body = { op: 'trim', params: { start: 0, end: 5 } };
+    const d1 = await OFF.api('POST', '/v1/works/' + workId + '/dsp', { token: g.token, json: body });
+    assert.strictEqual(d1.status, 202, '前置：首次 dsp 必须 202，实际 ' + d1.status + ' ' + d1.text.slice(0, 240));
+    const d2 = await OFF.api('POST', '/v1/works/' + workId + '/dsp', { token: g.token, json: body });
+    assert.strictEqual(d2.status, 202, '幂等重放也必须 202（同一 job），实际 ' + d2.status + ' ' + d2.text.slice(0, 240));
+    assert.strictEqual(d2.json.job_id, d1.json.job_id, '第二次必须命中同一个 job（幂等），实际 ' + d1.json.job_id + ' vs ' + d2.json.job_id);
+    const bal = (await OFF.credits(g.token)).balance;
+    assert.strictEqual(bal, 50, 'dsp 那一笔从没真扣 → 幂等命中的补偿退款必须整条跳过（退了就是 55 = 凭空造钱），实际 ' + bal);
+    const led = OFF.db.ledgerRows(g.user.id);
+    assert.ok(!led.rows.some((x) => x.reason === 'refund'), '账本里不许出现凭空 refund 行：' + JSON.stringify(led.rows));
+    assert.strictEqual(sumDelta(led), 50, 'Σdelta 必须仍等于 balance=50，实际 Σ=' + sumDelta(led));
   });
 });

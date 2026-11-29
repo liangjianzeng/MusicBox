@@ -545,14 +545,19 @@ function completeMvClip(job, result, savedMap) {
         creditsCost: charged ? cost : 0,
         parentJobId: job.id,
       });
-      if (lipBypassId && !lr.idempotent) CG.linkJob(lipBypassId, lr.job.id);
+      if (lipBypassId) {
+        // 放行那一笔没生出 job（幂等命中）⇒ 就地结清留痕，别留一条活凭证去误配别人的退款
+        if (!lr.idempotent) CG.linkJob(lipBypassId, lr.job.id);
+        else CG.release(lipBypassId, 'mv_lipsync 幂等命中：未生出 job');
+      }
       // 父任务转入"等待对口型"：延长租约，由清扫器看护（同 music→transcode 语义）
       store.run('UPDATE jobs SET status=?, progress=?, lease_expire_at=? WHERE id=?', 'running', 90, U.isoAfterMs(2 * config.engine.leaseMs), job.id);
       if (job.user_id) bus.jobProgress(job.user_id, job.id, 90, '对口型中');
       if (project) broadcastMvProgress(project.id, '镜头演唱画面完成，进入口型校准');
       return { ok: true, take_id: takeId, lipsync: true };
     } catch (e) {
-      if (charged) { try { credits.refund(job.user_id, cost, 'mv_project', project.id); store.run('UPDATE mv_projects SET credits_cost=MAX(0,credits_cost-?) WHERE id=?', cost, project.id); } catch (e2) {} }
+      // 开关关着 ⇒ 这一笔没写扣分账 ⇒ 退款整条跳过（只结清留痕）；开关开着 ⇒ 与今天逐字节一致
+      if (charged) { try { if (lipBypassId) CG.release(lipBypassId, 'mv_lipsync 派单失败：补偿退款整条跳过'); else credits.refund(job.user_id, cost, 'mv_project', project.id); store.run('UPDATE mv_projects SET credits_cost=MAX(0,credits_cost-?) WHERE id=?', cost, project.id); } catch (e2) {} }
       store.log('job.mv.lipsync_skip', { job_id: job.id, shot_id: shot.id, reason: String((e && e.code) || e && e.message).slice(0, 80) });
       // 余额不足/派单异常 → 不阻塞成片（clip 已交付），走普通收口
     }
@@ -734,9 +739,14 @@ function maybeAutoCompose(projectId) {
         payload: { project_id: p.id, takes, audio_master: (work && work.audio_master) || null, title: lex.sanitize(p.title || (work && work.title) || 'MV') },
         userId: p.user_id, idemKey, creditsCost: cost,
       });
-      if (acBypassId && !cr.idempotent) CG.linkJob(acBypassId, cr.job.id);
+      // 开关关着 ⇒ 这一笔没写扣分账：幂等命中就就地结清留痕，别留活凭证去误配别的 job 的退款
+      if (acBypassId) {
+        if (!cr.idempotent) CG.linkJob(acBypassId, cr.job.id);
+        else CG.release(acBypassId, 'mv_compose 幂等命中：未生出 job');
+      }
     } catch (e) {
-      credits.refund(p.user_id, cost, 'mv_project', p.id);
+      // 开关关着 ⇒ 退款整条跳过（只结清留痕）；开关开着 ⇒ 与今天逐字节一致
+      if (acBypassId) CG.release(acBypassId, 'mv_compose 派单失败：补偿退款整条跳过'); else credits.refund(p.user_id, cost, 'mv_project', p.id);
       store.run('UPDATE mv_projects SET credits_cost=MAX(0,credits_cost-?), status=?, updated_at=? WHERE id=?', cost, 'shooting', U.nowIso(), p.id);
       throw e;
     }

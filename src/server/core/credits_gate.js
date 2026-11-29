@@ -105,6 +105,27 @@ function linkJob(bypassId, jobId) {
   } catch (e) { return false; }
 }
 
+// 放行的那一笔最终**没生出 job**（enqueue 撞幂等 / 派单前放弃）：把这条留痕就地结清。
+// 为什么必须结清：留痕是"这一笔没扣过、别退它"的凭证。一条挂着 job_id=null 的活凭证既不等于已派单，
+// 也不等于已闭环 —— 调用方此时若再按坐标发一次补偿退款，takeRefundSuppression 的模糊匹配会去抓
+// **同坐标最早那条**留痕结清（很可能是另一个还活着的 job 的凭证），于是那个 job 日后失败时按 job_id
+// 认不到账 → 照退 → 凭空造钱。按 id 精确结清，不做坐标匹配。
+// 只动 settled 位 + 审计，绝不碰 credit_ledger；开关开着时调用方根本拿不到 bypassId，走不到这里。
+function release(bypassId, detail) {
+  if (!bypassId) return false;
+  try {
+    const row = store.get('SELECT id,user_id,scope,ref_type,ref_id,cost FROM credit_bypass WHERE id=? AND settled=0', String(bypassId));
+    if (!row) return false;
+    store.run('UPDATE credit_bypass SET settled=1 WHERE id=?', String(bypassId));
+    store.log(AUDIT_KIND, {
+      bypass_id: row.id, scope: 'released', user_id: row.user_id, ref_type: row.ref_type, ref_id: row.ref_id,
+      cost: row.cost, reason: '放行的那一笔没有生出 job（幂等命中/派单放弃）：从未扣分 ⇒ 补偿退款整条跳过，留痕就地结清',
+      detail: detail == null ? undefined : detail,
+    });
+    return true;
+  } catch (e) { return false; }
+}
+
 // 配对退款抑制：调用方（credits.refund）准备退款前先问一句「这笔钱当初是真扣的吗」。
 // 命中 → 标记该留痕已结清并返回 true（调用方**必须跳过**账本写入，否则会凭空造钱）。
 // 只在开关关着时才可能被调用到；开关开着时 refund 的行为与今天逐字节一致。
@@ -161,5 +182,5 @@ function takeRefundSuppressionByJob(jobId, userId) {
 module.exports = {
   FLAG_KEY, AUDIT_KIND,
   envPin, creditsEnforced, state,
-  bypass, linkJob, takeRefundSuppression, takeRefundSuppressionByJob,
+  bypass, linkJob, release, takeRefundSuppression, takeRefundSuppressionByJob,
 };

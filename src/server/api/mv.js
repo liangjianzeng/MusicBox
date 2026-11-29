@@ -628,15 +628,24 @@ function chargeThenEnqueue(user, project, { jobType, cost, reason, payload, idem
       // 但 job 身份必须挂回留痕上，否则这个 job 日后失败会退一笔从没扣过的钱。
       let bypassId = null;
       if (cost > 0) bypassId = (credits.charge(user.id, cost, reason, 'mv_project', fresh.id) || {}).bypass_id || null;
+      // 这一笔没生出 job 时的收口。开关开着（bypassId 恒 null）⇒ 走 credits.refund，与今天逐字节一致；
+      // 开关关着 ⇒ 那一笔压根没写扣分账，退款整条跳过，只把留痕按 id 结清：按坐标发退款会被
+      // takeRefundSuppression 的模糊匹配抓走**同坐标最早**那条留痕（多半是另一个还活着的 job 的凭证），
+      // 那个 job 日后失败时按 job_id 认不到账 → 照退 → 凭空造钱。
+      const compensate = () => {
+        if (cost <= 0) return;
+        if (bypassId) { CG.release(bypassId, jobType + ' 未生出 job：补偿退款整条跳过'); return; }
+        credits.refund(user.id, cost, 'mv_project', fresh.id);
+      };
       let r;
       try {
         r = engine.enqueue({ type: jobType, payload, userId: user.id, idemKey: retry, creditsCost: cost });
       } catch (e) {
-        if (cost > 0) credits.refund(user.id, cost, 'mv_project', fresh.id);
+        compensate();
         throw e;
       }
       if (r.idempotent) {
-        if (cost > 0) credits.refund(user.id, cost, 'mv_project', fresh.id);
+        compensate();
         return { status: 202, body: { job_id: r.job.id, credits_charged: 0, idempotent: true } };
       }
       if (cost > 0) {

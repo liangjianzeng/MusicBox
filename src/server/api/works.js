@@ -470,7 +470,13 @@ function dsp(ctx) {
     type: 'dsp', payload: { op, src: srcs[0], srcs, params, work_id: w.id }, userId: user.id,
     idemKey: normalizeForIdem(user, 'dsp', { op, params, candidate_id: w.id }), creditsCost: AC.credits().dsp,
   });
-  if (!r.idempotent) { if (dspBypassId) CG.linkJob(dspBypassId, r.job.id); } else { credits.refund(user.id, AC.credits().dsp, 'dsp', 'work', w.id); }
+  // 开关关着时这一笔从没写扣分账：幂等命中就**不发**补偿退款 —— refund 的坐标是 ('dsp','work')、
+  // 扣分/留痕的坐标是 ('work',w.id)，takeRefundSuppression 按坐标认不到账，退下去就是凭空造钱
+  // （实测：连点两次 dsp，余额 +5）。改为把那条留痕按 id 就地结清（见 credits_gate.release）。
+  // 开关开着时 dspBypassId 恒为 null ⇒ 走 else，与今天逐字节一致。
+  if (!r.idempotent) { if (dspBypassId) CG.linkJob(dspBypassId, r.job.id); }
+  else if (dspBypassId) { CG.release(dspBypassId, 'dsp 幂等命中：未生出 job，补偿退款整条跳过'); }
+  else { credits.refund(user.id, AC.credits().dsp, 'dsp', 'work', w.id); }
   return { status: 202, body: { job_id: r.job.id } };
 }
 

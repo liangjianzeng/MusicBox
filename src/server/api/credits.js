@@ -33,6 +33,12 @@ function ensureDaily(userId) {
 // 为什么不写成负余额：① 后续 refund 是按 cost 退的，没扣过的钱照退 = 凭空造钱（资损）；
 // ② ensureDaily 只结清 >0 的余额，负余额永远留在账上，开关开回来时这些人被永久锁死。
 // 放行事实由 gate 落 credit_bypass 表 + audit(credits_bypassed)，与上面的退款抑制一一配对。
+//
+// 2026-11-29 修（小米13 真机取证 cl_3446ea57051cb6fc0260）：闸门必须**每一笔都问**，与余额够不够无关。
+// 旧写法是 `bal < cost ? CG.bypass(...) : null` —— 只在余额不足那一支问一次，于是余额够的人直接
+// 落到 appendLedger 真扣，开关等于只管"别给穷报错"，没做到"这一笔不该扣"：开关关着时游客 50→5 被真扣 45。
+// 而且那条支路没有 bypass 行 ⇒ works.js 的 linkJob 不发生 ⇒ engine 的失败退款认不到账（失败即凭空造钱）。
+// 现在：判据仍然只有一份（CG.bypass 内部问 creditsEnforced，开着时恒回 null ⇒ 下面整段与今天逐字节一致）。
 function charge(userId, cost, reason, refType, refId) {
   cost = Math.max(0, Math.trunc(Number(cost) || 0));
   if (cost === 0) return { ok: true, balance_after: store.getBalance(userId), charged: false };
@@ -40,7 +46,7 @@ function charge(userId, cost, reason, refType, refId) {
   ensureDaily(userId);
   return store.tx(() => {
     const bal = store.getBalance(userId);
-    const bypassId = bal < cost ? CG.bypass({ scope: 'charge', userId, action: reason, cost, balance: bal, refType, refId }) : null;
+    const bypassId = CG.bypass({ scope: 'charge', userId, action: reason, cost, balance: bal, refType, refId });
     if (bypassId) return { ok: true, balance_after: bal, charged: false, bypassed: true, bypass_id: bypassId };
     if (bal < cost) throw new U.ApiError('CREDITS_NOT_ENOUGH', `积分不足，本次需要 ${cost} 积分，当前余额 ${bal}`);
     const after = store.appendLedger(userId, -cost, reason, refType, refId);
