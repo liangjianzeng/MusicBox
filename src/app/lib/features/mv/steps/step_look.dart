@@ -289,7 +289,15 @@ class _StepLookState extends ConsumerState<StepLook> {
               ),
             ),
           // 失败必须给出路：任务到 failed/canceled 终态时显出重拍入口（不是"再等等"）。
-          if (!confirmed && (wizard.castJobFailed || wizard.videoJobFailed))
+          // 成功态也必须给得出路（V50，真机抓到）：三张脸出来了却不满意，屏幕上却一个
+          // 重拍按钮都没有，用户只能干看着。服务端早就支持重派（POST …/jobs 实测 202 且
+          // idempotent:false、正常扣费），App 侧 retryCastImage 也只挡两种情形，缺的从来
+          // 只是这个入口。两条红线保留：任务在飞不许再给（白烧引擎与 ⚡）、拍板固化后不许
+          // 再给（改了脸，已确认的角色就和首帧对不上了）。
+          if (!confirmed &&
+              (wizard.castJobFailed ||
+                  wizard.videoJobFailed ||
+                  (cands.isNotEmpty && !wizard.castJobInFlight)))
             SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
@@ -298,14 +306,16 @@ class _StepLookState extends ConsumerState<StepLook> {
                     : () async {
                         setState(() => _busy = true);
                         try {
-                          final err = wizard.castJobFailed
+                          // 视频没失败过就不要去重拍视频：cast 失败与成功态都是重拍定妆照。
+                          final againCast = !wizard.videoJobFailed;
+                          final err = againCast
                               ? await n.retryCastImage()
                               : await n.retryCastVideo(pickedUrl);
                           if (!mounted) return;
                           if (!context.mounted) return;
                           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                               content: Text(err ??
-                                  (wizard.castJobFailed
+                                  (againCast
                                       ? '定妆照已重新发起'
                                       : '定妆视频已重新发起'))));
                           ref
@@ -322,7 +332,12 @@ class _StepLookState extends ConsumerState<StepLook> {
                         height: 14,
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : Icon(Icons.refresh_rounded, size: 16),
-                label: Text(wizard.castJobFailed ? '重拍定妆照' : '重拍定妆视频',
+                label: Text(
+                    wizard.castJobFailed
+                        ? '重拍定妆照'
+                        : (wizard.videoJobFailed
+                            ? '重拍定妆视频'
+                            : '再拍一组定妆照'),
                     style: TextStyle(fontSize: 12.5)),
               ),
             ),
