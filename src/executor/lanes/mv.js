@@ -770,6 +770,21 @@ const PHOTO_PROMPT = 'keep the exact same person, face, hairstyle, clothing and 
 const CAST_TEXT_PROMPT = 'character sheet portrait, full face clearly visible, photorealistic, natural studio light, '
   + 'plain background, no text, no caption, no watermark, no poster layout';
 
+// 定妆 AI 通道（无参考照，引擎造脸）的画面描述组装。
+// 抽成纯函数是为了能被判词钉住：性别是硬事实，不是风格点缀。
+const CAST_GENDER_WORD = { f: 'young woman', m: 'young man' };
+// desc 里出现的性别词一律剥掉：性别由用户选的 gender 权威提供，不许文案翻案。
+const CAST_GENDER_STRIP = /\b(?:wo)?man\b|\bgirl\b|\bboy\b|\bfemale\b|\bmale\b|\bgender\b|男|女/gi;
+
+function castPromptDesc(p) {
+  const word = CAST_GENDER_WORD[String(p.gender || '').trim().toLowerCase()] || 'young person';
+  const extra = String(p.desc || '')
+    .replace(CAST_GENDER_STRIP, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return [word + ', studio portrait', extra].filter(Boolean).join(', ').slice(0, 900);
+}
+
 async function realCastImage(job, ctx) {
   const p = job.payload || {};
   const seedBase = seedFor(p, ctx.cfg, 0), size = engineSize(p, ctx.cfg, CAST_IMG);
@@ -780,7 +795,7 @@ async function realCastImage(job, ctx) {
   // 原片必须先等比裁到与生成档同宽高比再上传：不裁＝让模型把人拉瘦来凑 864×1536（实测原片 0.46 对 0.5625）。
   const refSrc = photoMode ? await prepareImageForEngineAbs(ctx.cfg, ctx, portraitAbs, size.w, size.h, '定妆原片') : null;
   const refImage = photoMode ? await comfy.uploadAsset(ctx.cfg, fs.readFileSync(refSrc.abs), path.basename(refSrc.abs)) : null;
-  const desc = String(p.desc || (p.gender === 'm' ? 'young man, studio portrait' : 'young woman, studio portrait')).slice(0, 900);
+  const desc = castPromptDesc(p);
   const files = [], faceScores = [], gateReasons = [], levels = [];
   for (let i = 1; i <= CAST_IMG.n; i++) {
     const denoise = PHOTO_DENOISE_LEVELS[(i - 1) % PHOTO_DENOISE_LEVELS.length];
@@ -1416,6 +1431,7 @@ async function runMvJob(job, ctx, helpers) {
 }
 
 module.exports = {
+  castPromptDesc,
   runMvJob, BRANCH,
   // 视频主模型挑选：导出给判词复用（真引擎在跑哪档权重，端上/日志必须能说清）
   pickVideoUnet, DEFAULT_VIDEO_UNET, UNET_PREFS,
