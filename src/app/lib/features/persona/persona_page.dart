@@ -30,110 +30,116 @@ class _PersonaPageState extends ConsumerState<PersonaPage> {
   Widget build(BuildContext context) {
     final personas = ref.watch(personasProvider);
     final defaultId = ref.watch(defaultPersonaProvider);
-    return SafeArea(
-      bottom: false,
-      child: Column(
-        children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 10, 16, 8),
-            child: Row(
-              children: [
-                Text('声音人格',
-                    style:
-                        TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-                Spacer(),
-              ],
+    // 这页现在只能从「我的 → 声音与人格」push 进来（伴创灰度命中后 tab 槽被顶掉），
+    // 而 MaterialPageRoute 不替你包 Material：根节点直接是 SafeArea 时，页内文字没有
+    // Material 的 DefaultTextStyle 可继承，整页落到 MaterialApp 的兜底样式
+    // （material/app.dart 的 _errorTextStyle：48px monospace、红字、双黄下划线）。
+    // 包一层 Scaffold 就是为了拿到那个 Material —— 不是换皮。
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 10, 16, 8),
+              child: Row(
+                children: [
+                  Text('声音人格',
+                      style:
+                          TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                  Spacer(),
+                ],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: PrimaryButton(
-              text: '录一个新音色（20-40 秒）',
-              icon: Icons.mic_rounded,
-              expand: true,
-              onPressed: () => _recordDialog(),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: PrimaryButton(
+                text: '录一个新音色（20-40 秒）',
+                icon: Icons.mic_rounded,
+                expand: true,
+                onPressed: () => _recordDialog(),
+              ),
             ),
-          ),
-          Expanded(
-            child: personas.isEmpty
-                ? const Center(
-                    child: Text('还没有人格，录一段 20-40 秒的干净人声试试',
-                        style: TextStyle(color: Colors.white38)),
-                  )
-                : RefreshIndicator(
-                    onRefresh: () =>
-                        ref.read(personasProvider.notifier).load(force: true),
-                    child: ListView.builder(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: personas.length,
-                      itemBuilder: (ctx, i) {
-                        final p = personas[i];
-                        final isDefault = defaultId == p.id;
-                        return Card(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          child: ListTile(
-                            leading: CircleAvatar(
-                              backgroundColor: Theme.of(context)
-                                  .colorScheme
-                                  .primaryContainer,
-                              child: Text(p.name.characters.first,
-                                  style: TextStyle(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onPrimaryContainer)),
-                            ),
-                            title: Text(p.name),
-                            subtitle: Text(
-                                '${p.isPublic ? '公开 · ' : ''}被使用 ${p.useCount} 次'),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (isDefault)
-                                  const Chip(
-                                    label: Text('默认',
-                                        style: TextStyle(fontSize: 11)),
-                                    visualDensity: VisualDensity.compact,
-                                  )
-                                else
-                                  TextButton(
+            Expanded(
+              child: personas.isEmpty
+                  ? const Center(
+                      child: Text('还没有人格，录一段 20-40 秒的干净人声试试',
+                          style: TextStyle(color: Colors.white38)),
+                    )
+                  : RefreshIndicator(
+                      onRefresh: () =>
+                          ref.read(personasProvider.notifier).load(force: true),
+                      child: ListView.builder(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: personas.length,
+                        itemBuilder: (ctx, i) {
+                          final p = personas[i];
+                          final isDefault = defaultId == p.id;
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            child: ListTile(
+                              leading: CircleAvatar(
+                                backgroundColor: Theme.of(context)
+                                    .colorScheme
+                                    .primaryContainer,
+                                child: Text(p.name.characters.first,
+                                    style: TextStyle(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onPrimaryContainer)),
+                              ),
+                              title: Text(p.name),
+                              subtitle: Text(
+                                  '${p.isPublic ? '公开 · ' : ''}被使用 ${p.useCount} 次'),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (isDefault)
+                                    const Chip(
+                                      label: Text('默认',
+                                          style: TextStyle(fontSize: 11)),
+                                      visualDensity: VisualDensity.compact,
+                                    )
+                                  else
+                                    TextButton(
+                                      onPressed: () async {
+                                        await ref
+                                            .read(prefsProvider)
+                                            .setDefaultPersonaId(p.id);
+                                        ref
+                                            .read(
+                                                defaultPersonaProvider.notifier)
+                                            .state = p.id;
+                                      },
+                                      child: const Text('设为默认'),
+                                    ),
+                                  IconButton(
+                                    icon: const Icon(Icons.play_arrow_rounded),
+                                    tooltip: '创作时使用',
                                     onPressed: () async {
+                                      final messenger =
+                                          ScaffoldMessenger.of(context);
                                       await ref
                                           .read(prefsProvider)
                                           .setDefaultPersonaId(p.id);
+                                      if (!mounted) return;
                                       ref
                                           .read(defaultPersonaProvider.notifier)
                                           .state = p.id;
+                                      messenger.showSnackBar(SnackBar(
+                                          content: Text('已选「${p.name}」为默认音色')));
                                     },
-                                    child: const Text('设为默认'),
                                   ),
-                                IconButton(
-                                  icon: const Icon(Icons.play_arrow_rounded),
-                                  tooltip: '创作时使用',
-                                  onPressed: () async {
-                                    final messenger =
-                                        ScaffoldMessenger.of(context);
-                                    await ref
-                                        .read(prefsProvider)
-                                        .setDefaultPersonaId(p.id);
-                                    if (!mounted) return;
-                                    ref
-                                        .read(defaultPersonaProvider.notifier)
-                                        .state = p.id;
-                                    messenger.showSnackBar(
-                                        SnackBar(
-                                            content:
-                                                Text('已选「${p.name}」为默认音色')));
-                                  },
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
-                  ),
-          ),
-        ],
+            ),
+          ],
+        ),
       ),
     );
   }
