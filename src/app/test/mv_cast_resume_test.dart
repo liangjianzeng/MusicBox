@@ -36,6 +36,7 @@ class _FakeMvApi extends Fake implements MvApiClient {
   _FakeMvApi({this.candidates = const []});
   final List<Map> candidates;
   bool existing = false;
+  bool characterChanged = false;
   Map<String, dynamic>? lastCharacter;
   Object? lastResume;
   int createJobCalls = 0;
@@ -52,6 +53,7 @@ class _FakeMvApi extends Fake implements MvApiClient {
         return Future<Map>.value({
           'project': projectMap(castImages: candidates),
           if (existing) 'existing': true,
+          if (existing) 'character_changed': characterChanged,
         });
       case #project:
         return Future<Map>.value(projectMap(castImages: candidates));
@@ -120,6 +122,24 @@ void main() {
       expect(n.state.submitError, isNull, reason: '续作不是错误，不许顶红条');
       expect(api.createJobCalls, 0,
           reason: '三张定妆照都还在，再派一组＝白烧 10⚡ 与引擎');
+    });
+
+    testWidgets('V51-⑨ 续作但这个人变了（性别/通道/创意）：旧候选不作数，必须重拍一组',
+        (tester) async {
+      // 存量三张是"另一个人"的脸，接着用＝定妆照与已确认的角色不是同一人，比空白更坏。
+      final api = _FakeMvApi(candidates: const [
+        {'url': 'http://127.0.0.1/a.png', 'score': 0.7},
+        {'url': 'http://127.0.0.1/b.png', 'score': 0.6},
+        {'url': 'http://127.0.0.1/c.png', 'score': 0.5},
+      ])
+        ..existing = true
+        ..characterChanged = true;
+      final n = await mk(tester, api);
+      expect(await n.submitCast(), isTrue);
+      expect(api.createJobCalls, 1,
+          reason: '人换了还不重派＝把上一个性别的脸当定妆照交出去，V49 那类错误换个门回来');
+      expect(n.state.castJobId, 'j_new');
+      expect(n.state.step, 2);
     });
 
     testWidgets('V51-⑧ 新建（还没有任何候选）必须照旧派一次 cast（不许被我改成不干活）',
