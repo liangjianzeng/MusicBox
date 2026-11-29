@@ -19,6 +19,83 @@ const SYSTEM_PROMPT = [
   'mood 用中文常用情绪词；不确定填 unknown，禁止编造。',
 ].join('\n');
 
+// ——————————————————————————————————————————————————————————————————————————
+// 智能体（伴创）这一侧的**输出规矩**（2026-11-29 小米13 `98fc9410` 真机之后加的这一条）
+//
+// 现场：同一个位置连着两轮各编一个时长 ——
+//   第一轮「已经开始排队了，这次会出 3 条候选（约 3 分钟一首）」
+//   第二轮「已经开始排队了，这次会出 3 条候选（约 45 秒一条）」
+// 这两个数**服务端从来没有给过它**：`/v1/agent/*` 全程没有一个 ETA 字段（`PROPOSAL_TOOLS` 的
+// `est.minutes` 只进确认票给界面看，不进模型可见的任何载荷），所以那是凭空造的数，
+// 而且自己打自己的脸。这与我们已经砍掉的"呼吸转圈里的假预计时长"是同一类东西。
+//
+// 三条口径，与今天定过的"只说实话"一致：
+//  ① **修源头，不修嘴**：这里只在它开口之前把规矩说清；绝不拿判据去删/改模型已经回的话
+//     （那条路今天已经被否掉一次 —— `agentLooksLikeSelfIntro` 那个过滤器已删）。
+//  ② 拿不准就直说拿不准，不许填一个数糊过去。
+//  ③ 规矩挂在**服务端**：老包不重装也能被兜住（与 `thinking` 默认反转同一理由）。
+//     挂载点在 `api/agent.js` 的 `withOutputRules()`（`/v1/agent/llm` 转发前）。
+// 一个字不提钱（v5.9.8 红线，`scripts/verify_agent_ui.mjs` 扫 api/agent.js 的字面量）。
+const AGENT_RULE_MARK = '【服务端规矩';
+const AGENT_OUTPUT_RULES = [
+  AGENT_RULE_MARK + ' · 只说实话】',
+  '1. 只说你这一轮真拿到的东西：工具的返回、任务单上的参数、上面这些消息里已有的字。',
+  '2. 不许承诺任何时长、快慢、进度百分比 —— 「约 3 分钟一首」「大概 45 秒一条」「还要 5 分钟」'
+    + '「已经推进到 60%」这一类，只要不是从你看到的读数里抄来的，就是编数，一个字都不许说。',
+  '3. 分清两种数：任务单上写的「大约 180 秒」是**这首歌要多长**（那是参数，可以说）；'
+    + '「后台还要多久出结果」是预估，服务端没给你读数，你就没有依据。',
+  '4. 拿不准就直说拿不准：讲「这个我这边没有依据，得等后台回了才算数」，别填一个数糊过去。',
+  '5. 没办完别说办完；后台回了失败就说失败，并把它回的原话（例如那个错误码）念给用户。',
+  '6. 编号、作品、条目一律用工具回给你的那一个，不许自己编。',
+].join('\n');
+
+// 「无来源时长」判据 —— **只给判词与机检用，不许接进生产链路去删模型的话**。
+// 为什么要有它：这条缺陷（缺陷 B）要能被测试抓住，而"抓"的落点只能是产出文本；
+// 但抓到了也不许在端侧/服务端动文案（那是审查服务器回话，今天已被否掉一次）。
+// 判据刻意做成**语境式**：单独的「大约 180 秒」（那是歌曲时长，是参数，来自任务单）不算，
+// 只有绑上"还要多久 / 一首 / 一条 / 排队 / 就出"这类**交付时长**语境才算 —— 免得把正当参数咬掉。
+const DURATION_CLAIMS = [
+  { re: /(约|大约|大概|预计|估计|差不多)\s*[（(]?\s*\d+(\.\d+)?\s*(分钟|分|秒钟|秒|小时)[^。！？\n]{0,8}?(一首|一条|一镜|一个|就出|就好|出好|内出|之内|以内|等待|排队|交付|完成|出结果)/g, why: '给交付时长编了个数' },
+  { re: /(还要|再等|再过|不出意外|用不了)[^。！？\n]{0,8}?\d+(\.\d+)?\s*(分钟|秒钟|秒|小时)/g, why: '承诺了还要多久' },
+  { re: /\d+(\.\d+)?\s*(分钟|秒钟|秒|小时)\s*(左右|上下)/g, why: '交付时长报了个"左右"' },
+  { re: /(进度|完成度|推进)[^。！？\n]{0,6}?\d+\s*%|(\d+)\s*%\s*(的)?(进度|完成度|完成)/g, why: '报了没有依据的进度百分比' },
+  { re: /(马上|一会儿|很快|稍等|片刻)[^。！？\n]{0,4}(就好|就出|就出来|出好|完成)/g, why: '没有依据的"马上"类承诺' },
+];
+
+// 挑出产出里"没有来源的时长 / 进度"承诺。返回 [{text, why}]，空数组 = 干净。
+function unsourcedDurationClaims(text) {
+  const s = String(text == null ? '' : text);
+  const hits = [];
+  for (const { re, why } of DURATION_CLAIMS) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      hits.push({ text: m[0], why });
+      if (m.index === re.lastIndex) re.lastIndex++; // 零宽匹配防死循环
+    }
+  }
+  return hits;
+}
+
+// 把上面的规矩挂进这一轮转给上游的消息里（`api/agent.js` 在 `/v1/agent/llm` 转发前调它）。
+//
+// 三条讲究：
+//  · **幂等**：同一次会话重放、或端侧已经把规矩带在身上（内容里有 [AGENT_RULE_MARK]）就不重复挂 ——
+//    同一条规矩念两遍正是"念两遍"那一族；
+//  · **位置对**：端侧送来的第一条就是 system（`agent_guardrails.composeSystem`），
+//    规矩并进它那一条里，条数不变、位置也还是模型最先读到的地方；端侧没送才新起一条；
+//  · 这里只**加**不**删**：模型已经回的话一个字都不动（见上面「修源头，不修嘴」）。
+function withOutputRules(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const head = list.length ? list[0] : null;
+  if (head && String(head.role || '') === 'system') {
+    const c = String(head.content == null ? '' : head.content);
+    if (c.includes(AGENT_RULE_MARK)) return list;
+    return [{ ...head, content: (c ? c + '\n\n' : '') + AGENT_OUTPUT_RULES }, ...list.slice(1)];
+  }
+  return [{ role: 'system', content: AGENT_OUTPUT_RULES }, ...list];
+}
+
 // —— OpenAI 兼容单端点调用（DGX 托管多模态，文本+图像同一 /chat/completions）——
 // 端点/模型名走运行时节点解析（后台可配，不写死）；空表或节点失效时回退 config 默认值。
 async function chatCompletion(messages, timeoutMs) {
@@ -433,6 +510,7 @@ function genParamsFromCard(card) {
 }
 
 module.exports = {
-  SYSTEM_PROMPT, chatCompletion, chatCompletionWithRetry, chatToolCall, chatToolCallStream,
+  SYSTEM_PROMPT, AGENT_OUTPUT_RULES, AGENT_RULE_MARK, unsourcedDurationClaims, withOutputRules,
+  chatCompletion, chatCompletionWithRetry, chatToolCall, chatToolCallStream,
   extractJson, normalizeCard, enforce, fallbackCompile, compileIntent, genParamsFromCard,
 };

@@ -231,3 +231,47 @@ String agentStatusHeadline({required bool ok, required bool unverified, required
   if (unverified) return '还没探到服务器的状态（${url.isEmpty ? '地址没设' : url}），我不能替它说"能"。';
   return '连不上服务器（${url.isEmpty ? '地址没设' : url}），这一轮办不成事。';
 }
+
+// ── 一条后台任务的回执（2026-11-29 小米13 `98fc9410` 真机）─────────────────────
+//
+// 现场：执行器把同一个 job 连报 3 次失败，库里那一行已经是
+// `status=failed / attempts=3 / error_code=MOCK_FAIL`、`audit` 里也有 `job.failed`，
+// 屏上却还挂着「已经按你确认的这份交给后台排队，出 3 条候选，做好我会在这里放出来」，
+// 状态字停在「正在办」，2 分钟一个字没变（证据 `tmp/evidence/mi13-cv16/64-accounts-failure.txt`
+// + `65-r3-failed.png` 的 1:1 裁条）。病根不是"没说失败"，是**这句话一次都没被更新过**。
+//
+// 三条规矩：
+//  1. 状态字**只许**走 [agentStepTruthLabel] 那六档，这里给的是标签与回执正文，
+//     不许在这里另造一个"办好了 / 出结果了"；
+//  2. 等待态只能说"在等回话"，**不许**出现任何时长、百分比、"马上就好"（无依据的预估，
+//     与今天砍掉的"呼吸转圈里的假预计时长"同一类，见缺陷 B）；
+//  3. 失败回执必须把服务端回的 `error_code` 原样念出来（用户报障时能直接念给我们听），
+//     并明说这是**后台回的**失败，不是我们猜的。
+// 一个字不提钱（v5.9.8 红线，`scripts/verify_agent_ui.mjs` 扫得到本文件）。
+
+/// 这条回执这一步的内部名。**不上屏**，只用来判"有没有服务器背书"。
+const String kAgentJobToolName = 'job';
+
+/// 派单之后、终态之前的那一张卡。它说的是一件真的事：服务端手里有这个任务，我们还没拿到结果。
+const String kAgentJobWaitingLabel = '这一批交给了后台，我在等它回话';
+
+/// 后台真把这一批做完了（`jobs.status=done`）才配用这一句。
+const String kAgentJobDoneLabel = '后台回了话，这一批出完了';
+
+/// 后台回了失败（`jobs.status=failed/canceled`）。状态字由真相带出来（`没办成`），
+/// 这里只负责那张卡的标题 —— 两处不许各写一份判据。
+const String kAgentJobFailedLabel = '这一批没办成';
+
+/// 失败回执正文。[errorCode] 是服务端 `jobs.error_code` 的**原文**，一个字不改。
+String agentJobFailedReceipt(String? errorCode) {
+  final c = (errorCode ?? '').trim();
+  return '这一批没办成${c.isEmpty ? '' : '（后台回的是 $c）'} —— 后台说没做成，'
+      '我不替它说"还在办"。你再点一次「重试」，或者回「创建」那一页单独发起。';
+}
+
+/// 成功回执正文。[count] 用服务端回带的那个条数，不用模型草稿里的。
+/// 条数是服务端给的读数（"出了几条"），不是预估也不是进度 —— 这里永远不许出现"还要多久"。
+String agentJobDoneReceipt({int? count}) {
+  final n = count == null ? '' : '$count 条';
+  return '后台回了话：这一批$n出完了，去作品那一侧能听到。';
+}

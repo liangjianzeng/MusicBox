@@ -301,6 +301,75 @@ class TicketSettled extends AgentEvent {
   final String? reply;
 }
 
+// ── 任务终态（2026-11-29 小米13 `98fc9410` 真机：job 失败了两分钟，屏上还挂着「正在办」）──
+
+/// 一行 `jobs` 表能拿到的**最小读数**（宿主从 `GET /v1/jobs/:id` 取回来）。
+///
+/// 刻意只带这四样：进度、百分比、预计时长**一律不许进这条路** —— 屏幕上一条没有依据的
+/// "还差 40%" 与今天砍掉的"呼吸转圈里的假预计时长"是同一类东西。
+class AgentJobSnapshot {
+  const AgentJobSnapshot({
+    required this.status,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  /// `queued` / `leased` / `running` / `done` / `failed` / `canceled`（服务端 jobs 表原文）。
+  final String status;
+
+  /// 服务端 `error_code` 原文（真机那条是 `MOCK_FAIL`）。上屏时一个字都不改。
+  final String? errorCode;
+  final String? errorMessage;
+
+  bool get terminal =>
+      status == 'done' || status == 'failed' || status == 'canceled';
+  bool get succeeded => status == 'done';
+
+  /// 取消也算没办成：它没有产出任何东西，把它说成"办好了"才是撒谎。
+  bool get failed => status == 'failed' || status == 'canceled';
+
+  /// 从响应体取读数。`GET /v1/jobs/:id` 的响应体**就是那一行 job 本身**
+  /// （`{id,type,status,progress,note,error:{code,message}}`，契约 §「任务」），
+  /// 没有 `job` 这一层包裹 —— 装配处以前按 `r['job']` 解，于是那条通道**永远拿到 null**。
+  /// 这里两种形状都吃得下，是为了不把这一条再写错第二次。
+  factory AgentJobSnapshot.fromBody(Map<String, dynamic> body) {
+    var err = body['error'];
+    if (err is Map && err.isNotEmpty) {
+      return AgentJobSnapshot(
+        status: '${body['status'] ?? ''}'.trim(),
+        errorCode: err['code']?.toString(),
+        errorMessage: err['message']?.toString(),
+      );
+    }
+    return AgentJobSnapshot(
+      status: '${body['status'] ?? ''}'.trim(),
+      errorCode: body['error_code']?.toString(),
+      errorMessage: body['error_message']?.toString(),
+    );
+  }
+}
+
+/// 「给我这一行任务的读数」—— 由宿主接到 `GET /v1/jobs/:id` 上（见 `agent_bootstrap.dart`）。
+typedef AgentJobWatch = Future<AgentJobSnapshot?> Function(String jobId);
+
+/// 会话带得出任务读数时，界面就把派出去的那一批盯到**真终态**。
+///
+/// 为什么必须由端上来拉（而不是"等服务器推"）：服务端**确实**推 ——
+/// `core/engine.js` 的 `requeueOrFail` 在定失败时调 `bus.jobError(...)`，把
+/// `{type:'job.done', job_id, error}` 发给挂在 `/ws` 上的连接；但 `lib/features/agent/**`
+/// 里**没有任何一处 import `ws_client`**（用它的只有 features/create、features/mv、
+/// features/assistant），智能体这条线一个字都没订阅。唯一那条拉取通道 `job.status`
+/// 要模型自己想起来才调，而它的解包是错的（见 [AgentJobSnapshot.fromBody]）。
+/// 两头都指望不上，job 的终态就到不了屏幕 —— 这就是真机那一屏停了 2 分钟的「正在办」。
+abstract class AgentJobWatchCapableSession {
+  AgentJobWatch? get jobWatch;
+}
+
+/// 一条任务在界面上的两个固定身份：步骤卡的 id 与我们那条回执的 id。
+/// 两边共用同一份，是为了让"终态到来时该改哪一条"这件事只有一个答案。
+String agentJobStepId(String jobId) => 'agent-job:$jobId';
+String agentJobReceiptId(String jobId) => 'agent-job-receipt:$jobId';
+
 /// 端侧引擎的会话接口（唯一依赖面）。
 abstract class AgentSession {
   Stream<AgentEvent> get events;
@@ -842,12 +911,18 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     AgentTicketGateway? tickets,
     StyleCatalog? styleCatalog,
     bool Function()? isOnline,
+    AgentJobWatch? jobWatch,
+    Duration jobPollEvery = const Duration(seconds: 5),
+    int jobPollMax = 120,
     this.baseUrl = '',
   })  : _session = session,
         _askBudget = askBudget,
         _tickets = tickets,
         _catalog = styleCatalog ?? StyleCatalog.fallback,
         _isOnline = isOnline ?? _alwaysOnline,
+        _jobWatch = jobWatch,
+        _jobPollEvery = jobPollEvery,
+        _jobPollMax = jobPollMax,
         super(const AgentUiState()) {
     _sub = _session.events.listen(_onEvent, onError: (Object e) {
       state = state.copyWith(
@@ -917,10 +992,150 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   int? _workCount;
   bool _ticketPending = false;
 
+  // ── 把派出去的那一批盯到真终态（2026-11-29 小米13 真机：job 失败 2 分钟，屏上还是「正在办」）──
+  //
+  // 为什么这一位必须存在：`jobs` 表里那一行早就 `status=failed / error_code=MOCK_FAIL` 了，
+  // 而智能体这条线**谁都没去问** —— 服务端的 WSS 推送我们没订阅（`lib/features/agent/**`
+  // 里零处 `ws_client`），`job.status` 那个工具要模型自己想起来才调、而且它的解包是错的。
+  // 于是那条「已经交给后台排队 / 正在办」的回执从写下那一刻起**再没人改过**。
+  // 这里补的就是"有人去问一句"：真源 = `GET /v1/jobs/:id`（与 MV 步③ V46 同一口径），
+  // 问到的读数交给 [agentStepTruth] 判状态字 —— 界面自己不判 ok，也不许拿进度/时长演推进。
+  final AgentJobWatch? _jobWatch;
+  final Duration _jobPollEvery;
+
+  /// 最多问这么多次（默认 5s × 120 = 10 分钟，覆盖得住引擎那边的租约超时清扫）。
+  /// 问满就停手：继续敲服务端不改变任何事实，而"没问到"我们照旧不宣判（见 [syncJobsOnce]）。
+  final int _jobPollMax;
+  final Set<String> _watchedJobs = <String>{};
+  Timer? _jobTimer;
+  int _jobPolls = 0;
+  bool _syncingJobs = false;
+
+  /// 接线锁：这条通道到底挂上没有（测试与接线自检都读它 —— "修好了却没人调用"是这一类
+  /// 缺陷最省钱的收尾判词，MV 那边 V46-⑥ 用同一招钉过）。
+  bool get watchesJobs => _jobWatch != null;
+
   @override
   void dispose() {
     _sub?.cancel();
+    _jobTimer?.cancel();
+    _jobTimer = null;
+    _watchedJobs.clear();
     super.dispose();
+  }
+
+  /// 派单之后挂上这一条任务的回执卡，并开始盯它的终态。
+  ///
+  /// 这一档允许说「正在办」，因为它有真凭据：服务端刚回了一个真任务编号。
+  /// 它**不是**"演在推进" —— 这里没有一个字是预估（无 ETA、无百分比、无"马上好"）。
+  void _trackJob(String jobId, {int? count}) {
+    final id = agentJobStepId(jobId);
+    if (!state.steps.any((s) => s.id == id)) {
+      state = state.copyWith(
+        steps: <AgentStep>[
+          ...state.steps,
+          AgentStep(
+            id: id,
+            label: kAgentJobWaitingLabel,
+            state: AgentStepState.running,
+            truth: AgentStepTruth.working,
+            toolName: kAgentJobToolName,
+          ),
+        ],
+      );
+    }
+    _watchedJobs.add(jobId);
+    if (_jobWatch == null) return; // 没这条通道就明说没有：只留这张卡，绝不凭空轮询。
+    _jobPolls = 0;
+    _jobTimer?.cancel();
+    _jobTimer = Timer.periodic(_jobPollEvery, (_) => syncJobsOnce());
+  }
+
+  /// 问一遍手上还没定性的任务（真源 `GET /v1/jobs/:id`）。
+  ///
+  /// 三条不许越过的线：
+  ///  · **查不到 ≠ 失败**：返回 null 或这一跳抛错 → 状态一个字不改（与 MV V46-④ 同一口径）；
+  ///  · 未到终态不改口：`queued/running` 就说「正在办」，不编进度；
+  ///  · 一次定性：到了终态就摘掉盯梢，同一个任务不许被反复敲（V46-⑦ 同一口径）。
+  Future<void> syncJobsOnce() async {
+    final watch = _jobWatch;
+    if (watch == null || _syncingJobs || _watchedJobs.isEmpty) return;
+    _syncingJobs = true;
+    final pending = _watchedJobs.toList();
+    AgentJobSnapshot? snap;
+    String? jobId;
+    try {
+      for (final id in pending) {
+        snap = await watch(id);
+        if (snap != null && snap.terminal) {
+          jobId = id;
+          break;
+        }
+      }
+    } catch (_) {
+      snap = null; // 打不通 / 抛错：维持原状，等下一次，绝不凭空宣判。
+    } finally {
+      _syncingJobs = false;
+      _jobPolls++;
+      if (_jobPolls >= _jobPollMax) {
+        _jobTimer?.cancel();
+        _jobTimer = null;
+      }
+    }
+    if (jobId == null || snap == null) return;
+    _applyJobTerminal(jobId, snap);
+  }
+
+  /// 终态落地：状态字走 [agentStepTruth]（界面不自己判 ok），回执句子由我们自己改口。
+  void _applyJobTerminal(String jobId, AgentJobSnapshot snap) {
+    _watchedJobs.remove(jobId);
+    if (_watchedJobs.isEmpty) {
+      _jobTimer?.cancel();
+      _jobTimer = null;
+    }
+    final failed = snap.failed;
+    // `online: true` 不是放宽判据：这条读数本身就是刚从服务器取回来的 ——
+    // 那一刻它显然连得上，再判成「没连上，没办」就成了自相矛盾。
+    final truth = agentStepTruth(
+      toolName: kAgentJobToolName,
+      ok: !failed,
+      serverBacked: agentToolIsServerBacked(kAgentJobToolName, remoteReached: true),
+      online: true,
+    );
+    final code = (snap.errorCode ?? '').trim();
+    final msg = agentHuman((snap.errorMessage ?? '').trim());
+    final detail = failed ? <String>[if (code.isNotEmpty) code, if (msg.isNotEmpty) msg].join(' · ') : null;
+    final id = agentJobStepId(jobId);
+    final exists = state.steps.any((s) => s.id == id);
+    state = state.copyWith(
+      steps: <AgentStep>[
+        ...state.steps.map((s) => s.id == id
+            ? s.copyWith(
+                label: failed ? kAgentJobFailedLabel : kAgentJobDoneLabel,
+                state: failed ? AgentStepState.skipped : AgentStepState.done,
+                truth: truth,
+                detail: detail,
+                clearDetail: detail == null,
+              )
+            : s),
+        // 中途被换过装配 / 没有开头那条卡：留痕，不许整条吞掉（与 ToolResultReceived 同一规矩）。
+        if (!exists)
+          AgentStep(
+            id: id,
+            label: failed ? kAgentJobFailedLabel : kAgentJobDoneLabel,
+            state: failed ? AgentStepState.skipped : AgentStepState.done,
+            truth: truth,
+            detail: detail,
+            toolName: kAgentJobToolName,
+          ),
+      ],
+    );
+    _upsertReceipt(
+      agentJobReceiptId(jobId),
+      failed
+          ? agentJobFailedReceipt(code)
+          : agentJobDoneReceipt(count: _workCount),
+    );
   }
 
   // ── 用户动作 ────────────────────────────────────────────────────────────
@@ -1095,8 +1310,13 @@ class AgentUiController extends StateNotifier<AgentUiState> {
         phase: AgentPhase.idle,
         askLocked: started,
       );
-      _push(
-        AgentEntryRole.notice,
+      // 这句也是**我们自己的回执**：用 job 编号做键落，终态到来时 `_upsertReceipt` 才改得动它。
+      // 真机上正是这一句在 job 已经 `failed` 之后还挂着「做好我会在这里放出来」（V60 的现场）。
+      final receiptJobId = started ? (state.ticket?.jobId ?? '').trim() : '';
+      _upsertReceipt(
+        started && receiptJobId.isNotEmpty
+            ? agentJobReceiptId(receiptJobId)
+            : 'e${_entrySeq++}',
         // 这句是"人拍过板 + 服务端真建出了任务"才配说的；条数用服务端回带的那个，
         // 不用模型草稿里的（简报卡念 3 首、模型念 1 条那种自相矛盾就是这么来的）。
         started
@@ -1188,7 +1408,11 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           clearDraft: true,
           clearError: true,
           steps: <AgentStep>[
-            ...state.steps.map((s) => s.state == AgentStepState.running
+            // 唯一例外是任务回执卡（`agent-job:` 打头）：它背后有一行**真任务**，
+            // 用户又打一句话不构成"它没等到结果" —— 那张卡由 `syncJobsOnce` 拿真源定性，
+            // 在这里顺手判它「没办成」就是我们自己在演失败（V60-⑦ 钉的就是这一条）。
+            ...state.steps.map((s) => s.state == AgentStepState.running &&
+                    !s.id.startsWith('agent-job:')
                 ? s.copyWith(
                     state: AgentStepState.skipped,
                     truth: AgentStepTruth.failed,
@@ -1437,8 +1661,13 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           _workCount = count;
         }
         if (!state.confirming) {
-          _push(
-            AgentEntryRole.notice,
+          // 这条是我们自己的回执（不是服务器的话），所以它**必须**能被后来的真源改口 ——
+          // 用固定 id 落，终态到来时 `_upsertReceipt` 才能改这一条而不是再贴一条。
+          // 真机上它就是被 `_push` 贴成一去不回的历史，才停在「正在排队」两分钟。
+          _upsertReceipt(
+            jobId != null && jobId.isNotEmpty
+                ? agentJobReceiptId(jobId)
+                : 'e${_entrySeq++}',
             jobId != null && jobId.isNotEmpty
                 ? '已经开始做了：${count == null ? '正在排队' : '$count 条候选正在排队'}，好了我会放在这里等你听。'
                 : ((reply?.trim().isNotEmpty ?? false)
@@ -1446,6 +1675,8 @@ class AgentUiController extends StateNotifier<AgentUiState> {
                     : '这一步已经按你确认的办好了。'),
           );
         }
+        // 服务端真建出了任务 = 从此有人负责把它盯到终态（见 `syncJobsOnce` 的成因）。
+        if (jobId != null && jobId.isNotEmpty) _trackJob(jobId, count: count);
         // 票收成"已办成"并留下任务编号 —— 刻意**不带** clearTicket：
         // copyWith 里 `clearTicket ? null : …` 会把手上这份覆盖掉（票面一闪就没的那种 bug）。
         state = state.copyWith(
@@ -1686,15 +1917,34 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     return s;
   }
 
-  void _push(AgentEntryRole role, String text) {
+  void _push(AgentEntryRole role, String text, {String? id}) {
     final t = text.trim();
     if (t.isEmpty) return;
     state = state.copyWith(
       entries: <AgentChatEntry>[
         ...state.entries,
-        AgentChatEntry(id: 'e${_entrySeq++}', role: role, text: t),
+        AgentChatEntry(id: id ?? 'e${_entrySeq++}', role: role, text: t),
       ],
     );
+  }
+
+  /// 写 / 改**我们自己**那一条任务回执（不是服务器的话，也不是模型的话 —— 那两类一个字不改，
+  /// 见 `agentLooksLikeSelfIntro` 那份注释与今天的缺陷 B）。
+  ///
+  /// 为什么必须能改：真机上这条写完就再没人动过 —— 库里那一行 `status=failed` 已经两分钟，
+  /// 屏上还挂着「已经交给后台排队，做好我会在这里放出来」。我们自己的句子，
+  /// 事实变了就得由我们改成实话；留着进行时才是这次要修的错。
+  void _upsertReceipt(String id, String text) {
+    final t = text.trim();
+    if (t.isEmpty) return;
+    final i = state.entries.indexWhere((e) => e.id == id);
+    if (i < 0) {
+      _push(AgentEntryRole.notice, t, id: id);
+      return;
+    }
+    final next = <AgentChatEntry>[...state.entries];
+    next[i] = AgentChatEntry(id: id, role: next[i].role, text: t);
+    state = state.copyWith(entries: next);
   }
 
   void _fail(String msg, {String? keepText}) {
@@ -1766,9 +2016,17 @@ final agentUiProvider =
   // 第二次一切正常」（第二次时配置早已到位，没人再重建控制器）。
   // 判据同 `isOnline` 那条：**控制器不该因为远端回来一份数据就整份重建**。
   // 风格目录按 `ref.read` 起步，晚到的那份用 `ref.listen` **就地换**，聊天流一个字节不动。
+  final session = ref.watch(agentSessionProvider);
+  // 任务终态这条通道也从会话身上取（与"会话自己带出票面通道"同一套做法，见
+  // [agentTicketGatewayProvider]）：装配处挂上了 `GET /v1/jobs/:id`，界面就把派出去的
+  // 那一批盯到真终态。挂不上就是 null —— 只留那张卡，绝不拿别的东西凑、也不凭空轮询。
+  final jobWatch = session is AgentJobWatchCapableSession
+      ? (session as AgentJobWatchCapableSession).jobWatch
+      : null;
   final controller = AgentUiController(
-    session: ref.watch(agentSessionProvider),
+    session: session,
     tickets: ref.watch(agentTicketGatewayProvider),
+    jobWatch: jobWatch,
     styleCatalog: styleCatalogOfConfig(ref.read(remoteConfigProvider)),
     isOnline: () {
       try {

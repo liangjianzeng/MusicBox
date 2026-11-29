@@ -210,7 +210,13 @@ const NO_THINKING_TIMEOUT_MS = 30000;
 async function prepareLlmTurn(ctx) {
   const user = requireAgent(ctx);
   const b = ctx.body || {};
-  const { out: messages, chars } = validMessages(b.messages);
+  const { out: rawMessages, chars } = validMessages(b.messages);
+  // 服务端这一侧的输出规矩并进 system（缺陷 B，2026-11-29 小米13 真机：模型连着两轮各编一个
+  // 交付时长 ——「约 3 分钟一首」变「约 45 秒一条」，而服务端全程没给过它任何 ETA 读数）。
+  // 挂在服务端而不是端侧：老包不重装也能被兜住（与下面 `thinking` 默认反转同一理由），
+  // 而且这是**修源头** —— 我们只在它开口前把规矩说清，不拿判据去删模型已经回的话。
+  const messages = P.withOutputRules(rawMessages);
+  const ruleChars = messages === rawMessages ? 0 : P.AGENT_OUTPUT_RULES.length;
   const tools = validTools(b.tools);
   const maxTokens = Math.min(2000, Math.max(64, Math.trunc(Number(b.max_tokens) || 1024)));
 
@@ -235,7 +241,8 @@ async function prepareLlmTurn(ctx) {
 
   // 先按入参预估拦一道：字符数/4 粗估 prompt，加请求上限作 completion 上界。
   // 拦在这里而不是等模型回完再记 —— 回完再拦，token 已经花了。
-  const est = Math.ceil(chars / 4) + maxTokens;
+  // 服务端挂上去的那段规矩**一起算**：它同样要发出去，漏算等于给预估留了个乐观的洞。
+  const est = Math.ceil((chars + ruleChars) / 4) + maxTokens;
   if (est > TURN_TOKEN_CAP) {
     throw new U.ApiError('BAD_REQUEST', `单回合请求过大（约 ${est} tokens，上限 ${TURN_TOKEN_CAP}）。请精简历史消息或减少工具数量后重试。`, 413);
   }

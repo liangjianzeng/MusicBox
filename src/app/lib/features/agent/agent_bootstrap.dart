@@ -198,6 +198,19 @@ AgentSession buildCocreateSession(
   );
 
   late final AgentBridgeSession bridge;
+  // 任务读数（2026-11-29 小米13 真机之后补的这条通道）。
+  //
+  // `GET /v1/jobs/:id` 的响应体**就是那一行 job 本身**（契约 §任务：
+  // `{id,type,status,progress,note,error:{code,message}}`），没有 `job` 这一层包裹。
+  // 原来这里按 `r['job']` 解 —— 于是模型自己调 `job.status` 也**永远**拿到 null，
+  // 那条"模型自己看一眼进度"的通道从接上那天起就没通过一次。两种形状都吃得下，
+  // 是把这条坑一次填平，而不是再等谁去踩第二遍。
+  Future<Map<String, dynamic>?> rawJob(String jobId) async {
+    final r = await get('/v1/jobs/${Uri.encodeQueryComponent(jobId)}');
+    final inner = r['job'];
+    return inner is Map ? Map<String, dynamic>.from(inner) : r;
+  }
+
   final engine = buildAgentEngine(
     // LLM 这一路：整段出口 + 流式出口都给，失败换成带码的引擎异常（见 _withLlmErrorMapping）。
     transport: buildAgentTransport(
@@ -226,9 +239,8 @@ AgentSession buildCocreateSession(
       return _rows(r['works']).map(_workBrief).toList();
     },
     jobStatus: (jobId) async {
-      final r = await get('/v1/jobs/${Uri.encodeQueryComponent(jobId)}');
-      final j = r['job'];
-      return j is Map ? _jobBrief(Map<String, dynamic>.from(j)) : null;
+      final j = await rawJob(jobId);
+      return j == null ? null : _jobBrief(j);
     },
     intentRead: (intentId) async {
       final r = await get('/v1/intent/${Uri.encodeQueryComponent(intentId)}');
@@ -246,6 +258,12 @@ AgentSession buildCocreateSession(
     events: ctl.stream,
     onAnswer: onAnswer,
     tickets: tickets,
+    // 交给界面把派出去的每一批盯到真终态（判据与文案全在 `ui/agent_view_model.dart`，
+    // 这里只提供读数 —— 屏幕不许自己判 ok，也不许自己拼进度）。
+    jobWatch: (jobId) async {
+      final j = await rawJob(jobId);
+      return j == null ? null : AgentJobSnapshot.fromBody(j);
+    },
   );
   return bridge;
 }
@@ -308,12 +326,13 @@ class AgentProposalClient {
 
 /// 引擎 → 界面的防腐层。引擎事件在这里翻译完，`ui/` 下其余文件只认 UI 自己那套事件。
 class AgentBridgeSession
-    implements AgentSession, AgentBriefApproval, AgentTicketCapableSession {
+    implements AgentSession, AgentBriefApproval, AgentTicketCapableSession, AgentJobWatchCapableSession {
   AgentBridgeSession({
     required this.engine,
     required Stream<eng.AgentEvent> events,
     this.onAnswer,
     this.tickets,
+    this.jobWatch,
   }) {
     // 订阅只开一次：重复订阅会让同一步在界面上出现两遍（重复出卡那一类 bug 的根）。
     _sub = events.listen(_forward);
@@ -326,6 +345,13 @@ class AgentBridgeSession
   /// 出票通道。null = 这个会话**没有**开工的能力（灰度未接线，或测试里只看对话）。
   /// 缺它时工具如实回「没有交上去」，界面上也不会出现一颗点了没反应的票面按钮。
   final AgentProposalClient? tickets;
+
+  /// 任务读数通道（`GET /v1/jobs/:id`）。界面拿它把派出去的那一批盯到真终态 ——
+  /// 真机上服务端已经写了 `jobs.status=failed`，屏上还挂着「正在办」，就是因为**没人去问**
+  /// （WSS 的 `job.done` 这条线智能体没订阅，`job.status` 那个工具又指望模型自己想起来）。
+  /// null = 装配没挂这条通道，界面就只留那张回执卡、一次都不许凭空轮询。
+  @override
+  final AgentJobWatch? jobWatch;
 
   StreamSubscription<eng.AgentEvent>? _sub;
   /// **sync: true** —— 这条流上的事件顺序就是用户看到的顺序。
