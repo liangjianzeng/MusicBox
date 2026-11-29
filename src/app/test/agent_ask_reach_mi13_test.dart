@@ -241,18 +241,19 @@ void main() {
 
     final cardRect = tester.getRect(_cardArea);
     final contentH = _contentHeight(tester);
-    // 一条数就够：这一屏是不是真机那一屏的形状，全在这几个数里（红的时候也是先读它）。
-    // ignore: avoid_print
-    print('[H-pre] 卡区视口 ${cardRect.top.toStringAsFixed(1)}..${cardRect.bottom.toStringAsFixed(1)}'
+    // 这一屏是不是真机那一屏的形状（393×851：视口 389.9..797.7 高 407.8、内容 933.0、
+    // pixels 27.5、max 541.2，三张提问卡 185/137/185、简报卡 374），全由下面这两条 expect
+    // 的 reason 带出来 —— 红的时候直接读它，不需要平时往测试输出里灌 print。
+    String hPreShape() => '卡区视口 ${cardRect.top.toStringAsFixed(1)}..${cardRect.bottom.toStringAsFixed(1)}'
         '(高 ${cardRect.height.toStringAsFixed(1)}) 内容高 ${contentH.toStringAsFixed(1)} '
         'pixels ${_cardScroll(tester).position.pixels.toStringAsFixed(1)} '
         'max ${_cardScroll(tester).position.maxScrollExtent.toStringAsFixed(1)} '
         '三张提问卡高 ${find.byType(AgentAskCard).evaluate().map((e) => tester.getSize(find.byWidget(e.widget)).height.toStringAsFixed(0)).join('/')} '
-        '简报卡高 ${find.byType(AgentBriefCard).evaluate().isEmpty ? '—' : tester.getSize(find.byType(AgentBriefCard)).height.toStringAsFixed(0)}');
+        '简报卡高 ${find.byType(AgentBriefCard).evaluate().isEmpty ? '—' : tester.getSize(find.byType(AgentBriefCard)).height.toStringAsFixed(0)}';
     // 真机上卡区视口 ~985px 物理 = ~358 逻辑；内容 ~2300px 物理 = ~836 逻辑。
     expect(contentH, greaterThan(cardRect.height),
         reason: '前置：卡区装的东西必须比卡区能给的高（真机那一屏 836 vs 358），'
-            '否则这条判词判的是一个装得下的局面，绿得没有意义');
+            '否则这条判词判的是一个装得下的局面，绿得没有意义。当下形状：${hPreShape()}');
     // 开局那一滚是版面把**该答的第一题**摆到 `alignment: .02` 造成的（`_focusFirstUnanswered`），
     // 量级只有几 px（真机/测试里都是 27.5 这种数）。它不许把第三题带进视口，也不许是大段位移
     // —— 大段位移说明开局就有人替用户滚过屏幕，判词失去起点。
@@ -412,15 +413,18 @@ void main() {
     final contentH = _contentHeight(tester);
     final ctaRect = tester.getRect(semNode('就用这些，开始做（待你确认）'));
     final q3Rect = tester.getRect(find.text('曲风偏哪边？'));
-    // ignore: avoid_print
-    print('[H-record] 卡区视口高=${v.height.toStringAsFixed(1)} 内容高=${contentH.toStringAsFixed(1)} '
+    // 这条记录平时不外泄（不往测试输出里灌 print）：第三题正好进视口那一刻，主 CTA 落在
+    // 898.3..954.3 而卡区视口下沿只有 797.7 —— 整颗在视口外，与真机帧 20_b「紫色按钮从
+    // y≈1960 起被输入区裁掉一半」是同一件事。它一旦翻脸（那颗钮的可点性被看不见吞掉），
+    // 下面那条 expect 的 reason 就把这几个数原样吐给你。
+    String hRecord() => '卡区视口高=${v.height.toStringAsFixed(1)} 内容高=${contentH.toStringAsFixed(1)} '
         'pixels=${_cardScroll(tester).position.pixels.toStringAsFixed(1)} '
         'Q3.top=${q3Rect.top.toStringAsFixed(1)} '
         'CTA.top=${ctaRect.top.toStringAsFixed(1)} CTA.bottom=${ctaRect.bottom.toStringAsFixed(1)} '
         'CTA 整颗在视口内=${ctaRect.top >= v.top - 1 && ctaRect.bottom <= v.bottom + 1} '
-        'state.confirmGate.enabled=${c.state.confirmGate.enabled}');
+        'state.confirmGate.enabled=${c.state.confirmGate.enabled}';
     // 唯一硬要求：那颗钮的**可点性**不许因为看不见而被吞掉（看得见与否由上面那条记录 + 真机帧说话）。
     expect(c.state.confirmGate.enabled, isFalse,
-        reason: '记录条的前置：此时还剩第三题没答，主 CTA 就该是锁着的');
+        reason: '记录条的前置：此时还剩第三题没答，主 CTA 就该是锁着的。当下读数：${hRecord()}');
   });
 }
