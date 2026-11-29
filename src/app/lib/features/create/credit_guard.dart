@@ -26,6 +26,12 @@ int creditPrice(WidgetRef ref, String key, int fallback) {
 Future<bool> ensureCredits(BuildContext context, WidgetRef ref, int cost,
     {String action = '生成'}) async {
   final session = ref.read(sessionProvider);
+  // 积分总开关（服务端 core/credits_gate.js 是唯一判据，判定结果随 /v1/app/config 的 features 下发）：
+  // 关的时候这一侧闸门一并让路。服务端此刻已经不会因为积分不足拦任何业务，界面再弹「暂时无法开始」
+  // 就是界面说了算 —— 而它依据的还是上一次拉到的余额快照，比服务端真值更容易过时。
+  // 服务端没下发过这个 key（老服务端）→ 照旧拦，兼容写法同 RemoteConfig.creditsEnforced。
+  final rc = ref.read(remoteConfigProvider);
+  if (rc != null && !rc.creditsEnforced) return true;
   final bal = session.credits?.balance;
   if (bal == null || bal >= cost) return true;
   if (!context.mounted) return false;

@@ -440,6 +440,33 @@ CREATE TABLE IF NOT EXISTS replica_profiles (
 CREATE INDEX IF NOT EXISTS idx_replica_profiles_user ON replica_profiles(user_id, created_at DESC);
 `,
   },
+  {
+    // v23 · 积分总开关（2026-11-29）：开关关着时「本来该拦、被放行」的每一笔必须可逐条对账，
+    //      否则以后把开关开回来做积分单独验证时，没有任何依据说清"哪几笔本来会被拦"。
+    //      刻意**另立新表**而不给 credit_ledger 加列/加行：账本表结构与 Σdelta==balance 不变量一个字都不动
+    //      （放行时那一笔不写扣分账 —— 余额 0 扣成负数会让后续 refund 凭空造钱，且负余额在 ensureDaily
+    //      里永不结清）。job_id + settled 用于与失败退款配对：没扣过的钱不许退。
+    version: 23,
+    sql: `
+CREATE TABLE IF NOT EXISTS credit_bypass (
+  id TEXT PRIMARY KEY,
+  user_id TEXT,
+  scope TEXT NOT NULL,                    -- charge | mv.boot | mv.budget | fuse.mv | fuse.music | fuse.assistant
+  action TEXT,                            -- 业务动作（gen / dsp / mv_shot / ticket action …）
+  ref_type TEXT, ref_id TEXT,             -- 与原扣分同一坐标，退款配对用
+  job_id TEXT,                            -- 放行后生成的 job（失败退款认账用）
+  cost INTEGER DEFAULT 0,                 -- 本应扣的数（照算照记，只是不拿来拦）
+  balance INTEGER,                        -- 判定当刻的真实余额（照记，不篡改）
+  enforced_by TEXT,                       -- 判据来源：env:MB_CREDITS_ENFORCED=… 或 feature:creditsEnforced=…
+  detail TEXT,                            -- 附加上下文 JSON（threshold / spent / budget …）
+  settled INTEGER DEFAULT 0,              -- 1 = 与之配对的退款已抑制
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_bypass_user ON credit_bypass(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_credit_bypass_job ON credit_bypass(job_id);
+CREATE INDEX IF NOT EXISTS idx_credit_bypass_ref ON credit_bypass(user_id, ref_type, ref_id, settled);
+`,
+  },
 ];
 
 // 迁移容忍执行（抢救计划 P1-5「幂等 ALTER」）：历史库/半成品库升级到最新时，表或列常常**已经存在**

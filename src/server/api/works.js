@@ -13,6 +13,7 @@ const dict = require('../prompts/dictionary');
 const adjustPrompt = require('../prompts/adjust');
 const M = require('../core/modelnodes');
 const AC = require('../core/appconfig');
+const CG = require('../core/credits_gate');
 
 const requireUser = auth.requireUser;
 const G = config.gen;
@@ -127,9 +128,13 @@ function dispatchMusic(user, kind, params, opts) {
         || Date.parse(again.created_at) > Date.now() - 10 * 60000)) {
         return { job_id: again.id, charged: 0, idempotent: true };
       }
-      if (cost > 0) credits.charge(user.id, cost, opts.reason || 'gen', 'gen', kind);
+      // 积分总开关（core/credits_gate.js）关时 charge 放行并回 bypass_id：本事务内 enqueue 若撞幂等，
+      // 整笔回滚会连同这条留痕一起消失（不留"放行了却没派单"的假账）。
+      let bypassId = null;
+      if (cost > 0) bypassId = (credits.charge(user.id, cost, opts.reason || 'gen', 'gen', kind) || {}).bypass_id || null;
       const r = engine.enqueue({ type: 'music', payload, userId: user.id, idemKey, creditsCost: cost, parentJobId: opts.parentJobId || null });
       if (r.idempotent) throw new IdemRace();
+      if (bypassId) CG.linkJob(bypassId, r.job.id); // 未扣分的账要能被失败退款认账（见 engine.requeueOrFail）
       store.log('works.dispatch', { user_id: user.id, job_id: r.job.id, kind, cost });
       return { job_id: r.job.id, charged: cost, idempotent: false };
     });
@@ -458,14 +463,14 @@ function dsp(ctx) {
   if (!OPS.includes(op)) throw new U.ApiError('BAD_REQUEST', `op 仅支持 ${OPS.join('/')}`);
   const params = (b.params && typeof b.params === 'object') ? b.params : {};
   if (!w.audio_master) throw new U.ApiError('BAD_REQUEST', '该作品暂无音频源文件');
-  credits.charge(user.id, AC.credits().dsp, 'dsp', 'work', w.id);
+  const dspBypassId = (credits.charge(user.id, AC.credits().dsp, 'dsp', 'work', w.id) || {}).bypass_id || null;
   const srcs = [path.join(config.paths.out, w.audio_master)]
     .concat(U.toArr(params.srcs).map(s => confineArtifactSrc(user, s)));
   const r = engine.enqueue({
     type: 'dsp', payload: { op, src: srcs[0], srcs, params, work_id: w.id }, userId: user.id,
     idemKey: normalizeForIdem(user, 'dsp', { op, params, candidate_id: w.id }), creditsCost: AC.credits().dsp,
   });
-  if (!r.idempotent) { /* 已扣分 */ } else { credits.refund(user.id, AC.credits().dsp, 'dsp', 'work', w.id); }
+  if (!r.idempotent) { if (dspBypassId) CG.linkJob(dspBypassId, r.job.id); } else { credits.refund(user.id, AC.credits().dsp, 'dsp', 'work', w.id); }
   return { status: 202, body: { job_id: r.job.id } };
 }
 

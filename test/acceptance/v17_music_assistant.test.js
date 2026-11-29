@@ -9,6 +9,13 @@ const assert = require('node:assert');
 const { DatabaseSync } = require('node:sqlite');
 const H = require('./helpers.js');
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件的判词里就有「积分校验必须拦住」这一类（余额不足 400 / 预算护栏 402+paused / 助手熔断 409），
+// 它们钉的是开关**开**的那一侧，所以自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 缺省（关）下的对应判词 —— 「余额 0 也照样出票/派单/生成/试听、账照记、不退没扣过的钱」——
+// 在 test/acceptance/v50_credits_gate.test.js 里逐条钉死；两侧合起来才是完整的回归面。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 let S;   // 音乐助手开（规则模式：assistant_chat_music 灰度关）
 let S0;  // 音乐助手关 → 三端点全 404（保留 v1 行为）
 let S2;  // 灰度开 + LLM 不可达（降级不装忙、不冒充 LLM）
@@ -51,12 +58,12 @@ function collectStrings(node, pathStr, out) {
 
 describe('V17 音乐助手治理与确认票（mock）', () => {
   before(async () => {
-    S = await H.boot('V17', { env: { MB_MUSIC_ASSISTANT: '1' } });
+    S = await H.boot('V17', { env: Object.assign({}, CREDITS_ON, { MB_MUSIC_ASSISTANT: '1' }) });
     process.env.MB_VAR_ROOT = S.varDir; // 白盒模块与子进程同库（先设 env 再 require）
     mgov = require('../../src/server/l2music/governance.js');
     exec = require('../../src/server/l2music/execute.js');
-    S0 = await H.boot('V17OFF');                                    // 音乐助手关
-    S2 = await H.boot('V17LLM', { env: { MB_MUSIC_ASSISTANT: '1', MB_MUSIC_ASSISTANT_CHAT: '1' } }); // 灰度开、LLM 仍不可达
+    S0 = await H.boot('V17OFF', { env: CREDITS_ON });                                    // 音乐助手关
+    S2 = await H.boot('V17LLM', { env: Object.assign({}, CREDITS_ON, { MB_MUSIC_ASSISTANT: '1', MB_MUSIC_ASSISTANT_CHAT: '1' }) }); // 灰度开、LLM 仍不可达
   });
   after(async () => {
     if (S) await S.close();

@@ -108,6 +108,12 @@ class RemoteConfig {
       ? featureOn('assistant_core')
       : true;
 
+  /// 积分校验总开关（2026-11-29）：**唯一判据在服务端**（src/server/core/credits_gate.js），
+  /// 这里只是读它按本用户灰度判定后的结果，端侧绝不自己再判一次（两处判据 = 迟早打架）。
+  /// 老服务端不下发这个 key → 按「照旧校验」走，与 dspEnabled/persona 同一兼容写法。
+  bool get creditsEnforced =>
+      _features.containsKey('creditsEnforced') ? featureOn('creditsEnforced') : true;
+
   /// 版本策略：低于 min_supported 时 required=强制 / recommended=引导
   Map get _vp => (data['version_policy'] as Map?) ?? const {};
   String get updateMode => '${_vp['update_mode'] ?? 'none'}';

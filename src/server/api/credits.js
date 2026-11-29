@@ -5,6 +5,7 @@ const store = require('../core/store');
 const bus = require('../core/bus');
 const U = require('../core/util');
 const AC = require('../core/appconfig');
+const CG = require('../core/credits_gate');
 
 // 定价走运营配置中心（后台可改、热生效）；config.js 值仅作首次种子默认
 function COST() { return AC.credits(); }
@@ -28,17 +29,23 @@ function ensureDaily(userId) {
 }
 
 // 扣分（先扣分后派单）；余额不足抛 CREDITS_NOT_ENOUGH
+// 积分总开关（core/credits_gate.js 唯一判据）关时：这里放行，且**不写扣分账**。
+// 为什么不写成负余额：① 后续 refund 是按 cost 退的，没扣过的钱照退 = 凭空造钱（资损）；
+// ② ensureDaily 只结清 >0 的余额，负余额永远留在账上，开关开回来时这些人被永久锁死。
+// 放行事实由 gate 落 credit_bypass 表 + audit(credits_bypassed)，与上面的退款抑制一一配对。
 function charge(userId, cost, reason, refType, refId) {
   cost = Math.max(0, Math.trunc(Number(cost) || 0));
-  if (cost === 0) return { ok: true, balance_after: store.getBalance(userId) };
+  if (cost === 0) return { ok: true, balance_after: store.getBalance(userId), charged: false };
   if (!U.allowRate('credit:' + userId, 60, 60000)) throw new U.ApiError('RATE_LIMITED', '操作过于频繁，请稍后再试');
   ensureDaily(userId);
   return store.tx(() => {
     const bal = store.getBalance(userId);
+    const bypassId = bal < cost ? CG.bypass({ scope: 'charge', userId, action: reason, cost, balance: bal, refType, refId }) : null;
+    if (bypassId) return { ok: true, balance_after: bal, charged: false, bypassed: true, bypass_id: bypassId };
     if (bal < cost) throw new U.ApiError('CREDITS_NOT_ENOUGH', `积分不足，本次需要 ${cost} 积分，当前余额 ${bal}`);
     const after = store.appendLedger(userId, -cost, reason, refType, refId);
     store.onCommit(() => bus.creditDelta(userId, -cost, after)); // COMMIT 之后才推余额，崩溃不会留下"已扣款"幻影
-    return { ok: true, balance_after: after };
+    return { ok: true, balance_after: after, charged: true };
   });
 }
 
@@ -50,6 +57,11 @@ function refund(userId, cost, refType, refId, opts) {
   // 后到者不再入账。注意：**不能**拿 refType+refId 当默认查重键 —— 同一项目/同一 kind 的多次合法退款
   // 会被误吞，那是用户亏钱。查重只在事件本身唯一时启用。
   const onceId = opts && opts.once ? String(opts.once) : null;
+  // 开关关着时：当初那一笔若被放行（没真扣），这次退款必须跳过账本 —— 否则就是凭空造钱。
+  // 开关开着时 takeRefundSuppression 恒 false，下面整段与今天逐字节一致。
+  if (CG.takeRefundSuppression({ userId, cost, refType, refId, onceId, action: 'refund' })) {
+    return { ok: true, bypassed: true, balance_after: store.getBalance(userId) };
+  }
   const out = store.tx(() => {
     if (onceId && store.hasLedgerEntry(userId, 'refund', refType, onceId)) {
       return { ok: true, deduped: true, balance_after: store.getBalance(userId) };

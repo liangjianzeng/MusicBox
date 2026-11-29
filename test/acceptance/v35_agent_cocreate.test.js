@@ -16,6 +16,12 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const H = require('./helpers.js');
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本文件 V35-⑱c/d/e 的判词就是「超预算必须熔断：不发票、不派单、会话置 broken、后续 409」，
+// 属于「积分校验必须拦住」那一侧，自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 「关」侧（余额 0 照样出票派单、账照记、不退没扣过的钱）由 test/acceptance/v50_credits_gate.test.js 钉死。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 let S, adminToken, seq = 0;
 
 async function loginAdmin(ctx) {
@@ -58,7 +64,7 @@ const fuseAudit = (userId) => S.db.all("SELECT * FROM audit WHERE kind='assistan
 describe('V35 智能体共创 · 预算熔断（契约 v5.5.7）', () => {
   before(async () => {
     // LLM 在验收环境不可达 → mode=rule，判定确定，不会因模型抖动漏判熔断是否触发
-    S = await H.boot('V34', { env: { MB_MV_ASSISTANT_CHAT: '1', MB_MUSIC_ASSISTANT: '1', MB_MUSIC_ASSISTANT_CHAT: '1' } });
+    S = await H.boot('V34', { env: Object.assign({}, CREDITS_ON, { MB_MV_ASSISTANT_CHAT: '1', MB_MUSIC_ASSISTANT: '1', MB_MUSIC_ASSISTANT_CHAT: '1' }) });
     S.executor.transcodeMode = 'real';
     adminToken = await loginAdmin(S);
   });
@@ -180,7 +186,7 @@ describe('V35 智能体共创 · 原生 tools 面（契约 v5.5）', () => {
   const byName = Object.fromEntries(schemas.map((s) => [s.function.name, s.function]));
   // 自带上下文：上一个 suite 的 after() 已把 S 关掉，跨 suite 复用同一个会连不上（不是产品问题）
   let S2;
-  before(async () => { S2 = await H.boot('V35-tools'); });
+  before(async () => { S2 = await H.boot('V35-tools', { env: CREDITS_ON }); });
   after(async () => { if (S2) await S2.close(); });
 
   it('V35-㉞a 模型侧工具清单与治理白名单逐一对齐（防两份清单漂移）', () => {
@@ -297,7 +303,7 @@ describe('V35 智能体共创 · 原生 tool_calls 真跑（假 LLM）', () => {
     });
     await new Promise((r) => fake.listen(0, '127.0.0.1', r));
     const port = fake.address().port;
-    S3 = await H.boot('V35-llm');
+    S3 = await H.boot('V35-llm', { env: CREDITS_ON });
     const lg = await S3.api('POST', '/admin/login', { json: { username: 'admin', password: 'admin1234' } });
     adminToken = lg.json.token;
     const nc = await S3.api('POST', '/admin/model-nodes', {
@@ -377,7 +383,7 @@ const REAL_MODEL = process.env.MB_REAL_LLM_MODEL || 'qwen38-fp4';
 describe('V35 智能体共创 · 真机 LLM（可选）', { skip: REAL_URL ? false : '需真实 LLM：设 MB_REAL_LLM_URL 后开启' }, () => {
   let S4, adminToken;
   before(async () => {
-    S4 = await H.boot('V35-real');
+    S4 = await H.boot('V35-real', { env: CREDITS_ON });
     const lg = await S4.api('POST', '/admin/login', { json: { username: 'admin', password: 'admin1234' } });
     adminToken = lg.json.token;
     const nc = await S4.api('POST', '/admin/model-nodes', {
@@ -463,7 +469,7 @@ describe('V35 智能体共创 · 意图卡内核与检索（契约 v5.5.6~12）'
   ]);
 
   before(async () => {
-    S5 = await H.boot('V35-card');
+    S5 = await H.boot('V35-card', { env: CREDITS_ON });
     const lg = await S5.api('POST', '/admin/login', { json: { username: 'admin', password: 'admin1234' } });
     adminToken = lg.json.token;
     guest = await S5.newGuest();

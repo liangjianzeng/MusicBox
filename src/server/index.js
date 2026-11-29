@@ -238,7 +238,19 @@ function main() {
   // 模型节点/管理员种子（空表时写入默认，保证节点不写死且服务可启动）
   const modelnodes = require('./core/modelnodes');
   modelnodes.initDefaultNodes();
-  require('./core/appconfig').initDefaults(); // 功能开关种子（mv/dsp/persona/assistant_chat）
+  require('./core/appconfig').initDefaults(); // 功能开关种子（mv/dsp/persona/assistant_chat/creditsEnforced）
+  // 积分总开关的当前状态必须在启动日志里**一眼看见**（2026-11-29）：关着跑又不吭声，等于运营以为在计费、
+  // 实际所有余额不足的白嫖都放行 —— 这类"偷偷运行"的事故比拦错了人难查得多。判据只有一个出口
+  // （core/credits_gate.js：env 总闸 MB_CREDITS_ENFORCED → 运营 feature key creditsEnforced），
+  // 这行如实说明此刻是开是关、是谁定的、以及关着时账还是照常记。
+  const CG = require('./core/credits_gate');
+  const cs = CG.state();
+  console.log(new Date().toISOString(), '[credits] 积分校验=' + (cs.enforced ? '开' : '关') + '（判据 ' + cs.source + '）'
+    + (cs.partial
+      ? ' 灰度中：仅部分用户仍在校验'
+      : cs.enforced
+        ? ' ；余额不足照旧拦截'
+        : ' ；余额不足一律放行（出票/派单/生成/试听/DSP 不再被积分拦住），credits_cost 与审计照记，放行留痕见 credit_bypass 表 / audit kind=credits_bypassed'));
   require('./core/agentskills').ensureSeeds(); // 技能目录种子（契约 v5.5.12，rank 150 服务端下发）
   adminAuth.initDefaultAdmin();
   engine.start();

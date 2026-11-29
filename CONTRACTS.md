@@ -1117,3 +1117,24 @@ v5.9.1～v5.9.5 把 UI 的账本拆了，真机 K90 上模型仍在回复里说�
 **未改动的部分（刻意的）**：`/v1/credits` 与其鉴权、`credit_ledger` 账本、`fuseCheck` 成本闸门、
 服务端对积分不足的拒绝与文案、简约/标准/深度档的价目呈现（那是创作流，用户要按数量付钱，
 报价是应当的）。本增量只管智能体这一档。
+
+## v5.10 积分校验总开关（2026-11-29 追加，append-only）
+
+老板原话：「这个该死的积分很碍事，后端找到总入口。做积分总开关，当前全部关闭积分验证，最后需要再开启做积分的单独验证」。
+落点清单（改动前全服务端"因积分不足而拦"一共 9 处）：`api/credits.js charge()` 的 `bal < cost`｜
+`api/mv.js mvBoot()` 的报价总额硬顶｜`rules/mv_budget.js checkBudget()` 的 120% 预算护栏（含已 paused 的项目）｜
+`l2mv/governance.js fuseCheck()`｜`l2/governance_core.js fuseCheck()`（music 与统一助手共用，含 `l2music/governance.js` 的转调）｜
+派单前置共 5 个扣费调用点（`works.js dispatchMusic`、`works.js dsp`、`mv.js chargeThenEnqueue`、
+`engine.js` 对口型、`engine.js maybeAutoCompose`）全部经由 `charge()` 这一道闸。它们现在**只问一个出口**。
+
+| 版本 | 契约 | 理由 | 验证 |
+| --- | --- | --- | --- |
+| v5.10.1 | **判据只有一个出口**：`src/server/core/credits_gate.js` 的 `creditsEnforced(userId)` 是全服务端唯一的"此刻是否校验积分"判据；上面 9 个落点一律改成"要拦之前先问 gate"（`bypass()` 返回行 id = 放行，返回 null = 照今天拦）。**开**的状态下每个落点走的仍是原代码路径，一个字节都不许漂 | 闸门散在 6 个文件里，漏改一处就是"关不干净"；各处自己发明"怎么算关"就是"开不回来"——而"开回来做积分单独验证"是这次需求的后半句 | V50-A①②③④⑤（开着时 400/402+paused/409 全部照旧）；`MB_CREDITS_ENFORCED=1` 跑 v1/v2/v11/v13/v14/v15/v16/v17/v19/v20/v21/v25/v27/v29/v33/v41 全绿 |
+| v5.10.2 | **两个旋钮都能用，优先级固定**：① 环境变量总闸 `MB_CREDITS_ENFORCED=1\|0`（三态：未设=不表态；认不出的值按未设处理并把原话打进留痕，不许把 `ture` 悄悄当成 `false`）；② 运营 feature key `creditsEnforced` —— 沿用既有 `FLAG_KEYS`/`feature_flags`/`initDefaults`/`/admin/config/features`/`/v1/app/config` 那套，**不另造机制**，种子 `enabled=0`（当前要求的默认）+ `grayscale=1`（一拨就全员开回，要灰度就把 gray 调小）。启动日志必须显式打一行 `[credits] 积分校验=开/关（判据 …）`，灰度中要报"半开"而不是整开整关 | 缺省就得是"关"（老板要的是现在全关）；env 是给运维的硬闸（后台误改拨不回来），feature key 是给运营的灰度旋钮；"偷偷运行一个不计费的服务器"是这类开关最难查的事故形态 | V50-A⑥ / V50-B①⑥；现场探针（7912/7913/7914 三实例：env=1 压过 flag=off、非法值回落 flag 并在日志里点名） |
+| v5.10.3 | **关 = 不拦，但账照记**：余额校验放行、不返回 `CREDITS_NOT_ENOUGH`、不置 `paused`、不置会话 `broken`（置了就等于"这一单放过、下一单照拦"）；`est_credits`/票面估价照算照存、`mv_projects.credits_cost`、`jobs.credits_cost`、`assistant_metrics.credits`、审计行一律照写，`credit_ledger` 表结构 / `appendLedger` / `refund` 逻辑一行不动。**唯一例外**：本来会被拦的那一笔不写扣分账 —— 余额 0 扣成负数会让后续退款凭空造钱，而负余额在 `ensureDaily` 里永不结清（它只 expire>0），开关开回来时这些人被永久锁死 | "我们要的是不拦，不是不记"：以后开回来做积分单独验证时得有数据可比；而"照扣"在余额不足时必然制造负余额与凭空退款两条资损 | V50-B②③④（余额 0 走生成/试听/派单/开机/出票，全 202 且 `credits_cost`、审计、票面估价都在，余额不被扣成负数） |
+| v5.10.4 | **被放行的账必须能逐条区分**：新增 append-only 表 `credit_bypass`（schema v23：`user_id/scope/action/ref_type/ref_id/job_id/cost/balance/enforced_by/detail/settled/created_at`）+ `store.log('credits_bypassed', …)` 进 `audit`。刻意**另立新表**，不给 `credit_ledger` 加列加行、不碰 Σdelta==balance 不变量 | 只打个 console 等于没留痕；放行记录是以后"单独验证积分"的算账依据，必须可查可比对，还不能污染账本 | V50-B②（`scope/action/cost/balance/enforced_by` 逐字段断言 + audit 行带 user_id）；V50-B③（`charge`/`mv.boot`/`mv.budget` 三类 scope 都在） |
+| v5.10.5 | **资损闸：没扣过的钱不许退**。放行的那一笔在 `credit_bypass` 留下 id，派单成功后把 `job_id` 挂回去（`CG.linkJob`）；退款侧两处认账：同步补偿退款走 `credits.refund()` 内的 `takeRefundSuppression`（并先确认该坐标上没有还没退平的真扣分，免得把真退款误吞），job 失败自动退款走 `engine.requeueOrFail()` 里的 `takeRefundSuppressionByJob`。命中即跳过账本写入并记 `scope='refund_suppressed'` 留痕；`jobs.credits_cost` 的 CAS 清零照做 | 契约 §4 要求失败全额自动退款。余额 0 白嫖一单、再让它在执行器上失败，就能凭空刷出 45⚡ —— 关掉校验最容易被忽略的正是这一条 | V50-B⑤（余额 0 派单 → 连败 3 次 failed：余额仍 0、账本里**没有** refund 行、留痕 `settled=1`）；V50-A③（开着时退款照做到账） |
+| v5.10.6 | **对外契约形状一字不改**：`GET /v1/credits` 的 `balance/daily_quota/daily_used/prices/items` 全部照常返回**真值**（关校验 ≠ 删字段、≠ 置 null —— 端侧还在读它做展示）；`GET /v1/app/config` 的 `features` 里按既有规则多出 `creditsEnforced` 一个键（纯增字段，老包忽略） | 客户端与服务端的价格/余额展示同一份真源；把字段抹掉会让"我的"页与按钮价目表集体说谎（v5.6.15 的同一条教训） | V50-B⑦（两侧形状都钉）；`node scripts/verify_routes.mjs --with-contract` 无新增路由、三方对账照旧 |
+| v5.10.7 | **端侧闸门跟随服务端判定，不许有第二个判据**：`RemoteConfig.creditsEnforced` 读 `features.creditsEnforced`，`ensureCredits()` 在开关关时直接放行（不再弹「暂时无法开始」）；服务端**没下发过**这个键（老服务端）→ 按今天的行为照旧拦，与 `dspEnabled`/`personaEnabled` 同一兼容写法 | 服务端已经不拦了，界面还拿着上次拉到的余额快照弹窗，就是"界面说了算"，而且拦的可能是个其实够用的账号 | `cd src/app && flutter test` 全绿（363 passed / 1 skipped，基线 357 只准涨） |
+| v5.10.8 | **智能体一侧一个字都不提钱**：开关的说明文字、留痕文案、日志只出现在 `core/credits_gate.js`、运营端与「我的」页；`src/server/api/agent.js` 与 `features/agent/**` 零改动 | v5.9.8 红线：智能体里不呈现计费。把"现在不计费了"写进智能体的话术里就是当场违反那条 | `node scripts/verify_agent_ui.mjs` |
+| v5.10.9 | **回退口径**：判词里含"积分必须拦住"的既有套件（`v2_generate` V2-④、`v13_mv_contract` V13-⑫㉒、`v16_mv_assist` V16-⑤⑪、`v17_music_assistant` V17-⑧）自举时显式 `MB_CREDITS_ENFORCED=1` —— 它们钉的是"开"那一侧；缺省（关）下它们本就该红，红在缺省不是回归。关侧的对应用例集中在 `test/acceptance/v50_credits_gate.test.js` | 让"新默认"与"旧判词"互相矛盾地摆在同一批文件里，下次谁跑 `verify.sh --full` 都会当成回归去回滚这次改动 | 两侧各跑一遍：`=1` 与缺省各 157 tests（v50 的 14 条含在内），基线 143 tests 0 失败对齐 |

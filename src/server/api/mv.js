@@ -13,6 +13,7 @@ const auth = require('./auth');
 const credits = require('./credits');
 const U = require('../core/util');
 const AC = require('../core/appconfig');
+const CG = require('../core/credits_gate');
 const lex = require('../rules/mv_lexicon');
 const budget = require('../rules/mv_budget');
 const mvScript = require('../prompts/mv_script');
@@ -579,7 +580,10 @@ function chargeThenEnqueue(user, project, { jobType, cost, reason, payload, idem
       if (ex) return { status: 202, body: { job_id: ex.id, credits_charged: 0, idempotent: true } };
       const chk = budget.checkBudget(fresh, cost);
       if (!chk.ok) throw new U.ApiError('BUDGET_EXCEEDED', '项目预算护栏已触发（超预算 120% 自动暂停），请调整后经人工提高预算恢复', 402);
-      if (cost > 0) credits.charge(user.id, cost, reason, 'mv_project', fresh.id);
+      // 积分总开关关时 charge 会放行并回一个 bypass_id（那一笔没写扣分账）：派单照做、credits_cost 照记，
+      // 但 job 身份必须挂回留痕上，否则这个 job 日后失败会退一笔从没扣过的钱。
+      let bypassId = null;
+      if (cost > 0) bypassId = (credits.charge(user.id, cost, reason, 'mv_project', fresh.id) || {}).bypass_id || null;
       let r;
       try {
         r = engine.enqueue({ type: jobType, payload, userId: user.id, idemKey: retry, creditsCost: cost });
@@ -591,7 +595,10 @@ function chargeThenEnqueue(user, project, { jobType, cost, reason, payload, idem
         if (cost > 0) credits.refund(user.id, cost, 'mv_project', fresh.id);
         return { status: 202, body: { job_id: r.job.id, credits_charged: 0, idempotent: true } };
       }
-      if (cost > 0) store.run('UPDATE mv_projects SET credits_cost=credits_cost+?, updated_at=? WHERE id=?', cost, U.nowIso(), fresh.id);
+      if (cost > 0) {
+        store.run('UPDATE mv_projects SET credits_cost=credits_cost+?, updated_at=? WHERE id=?', cost, U.nowIso(), fresh.id);
+        if (bypassId) CG.linkJob(bypassId, r.job.id);
+      }
       store.log('mv.dispatch', { user_id: user.id, project_id: fresh.id, job_type: jobType, cost, initiated_by: payload && payload.initiated_by || 'user' });
       return { status: 202, body: { job_id: r.job.id, credits_charged: cost, idempotent: false } };
     });
@@ -881,9 +888,15 @@ async function mvBoot(ctx) {
     return { status: 202, body: { jobs: jobs.map((j) => j.id), credits_charged: 0, idempotent: true } };
   }
   // ③ 余额核验（报价总额硬顶，先扣后派单的前置）
+  // 积分总开关（core/credits_gate.js 唯一判据）：关 → 这一关放行，报价 est/est_ver 与余额照算照读，只是不拿来拦。
   const estTotal = Number(est.credits) || budget.estimate(p, shots).credits;
   const bal = store.getBalance(user.id);
-  if (bal < estTotal) throw new U.ApiError('CREDITS_NOT_ENOUGH', `积分不足，开机需要约 ${estTotal} 积分（含后续口型/合成），当前余额 ${bal}`);
+  if (bal < estTotal && !CG.bypass({
+    scope: 'mv.boot', userId: user.id, action: 'mv_boot', cost: estTotal, balance: bal,
+    refType: 'mv_project', refId: p.id, detail: { est_ver: p.est_ver, pending_shots: pending.length },
+  })) {
+    throw new U.ApiError('CREDITS_NOT_ENOUGH', `积分不足，开机需要约 ${estTotal} 积分（含后续口型/合成），当前余额 ${bal}`);
+  }
   // ④ 整批派单串行化；逐镜幂等、预算与扣费在同一事务
   const jobIds = [];
   let charged = 0;

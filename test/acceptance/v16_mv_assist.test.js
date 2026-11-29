@@ -9,6 +9,13 @@ const assert = require('node:assert');
 const { DatabaseSync } = require('node:sqlite');
 const H = require('./helpers.js');
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件的判词里就有「积分校验必须拦住」这一类（余额不足 400 / 预算护栏 402+paused / 助手熔断 409），
+// 它们钉的是开关**开**的那一侧，所以自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 缺省（关）下的对应判词 —— 「余额 0 也照样出票/派单/生成/试听、账照记、不退没扣过的钱」——
+// 在 test/acceptance/v50_credits_gate.test.js 里逐条钉死；两侧合起来才是完整的回归面。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 let S;   // 主套件（助手灰度关 → 规则模式）
 let S2;  // 助手灰度开 + LLM 不可达（降级不装忙 + 主流程零阻塞）
 let gov; // 治理表白盒（白名单外/参数注入两案由 HTTP 不可达，须白盒断言；MB_VAR_ROOT 已对齐子进程 DB）
@@ -47,10 +54,10 @@ function collectStrings(node, pathStr, out) {
 
 describe('V16 MV 助手治理与确认票（mock）', () => {
   before(async () => {
-    S = await H.boot('V16');
+    S = await H.boot('V16', { env: CREDITS_ON });
     process.env.MB_VAR_ROOT = S.varDir; // 白盒治理模块与子进程同库（先设 env 再 require）
     gov = require('../../src/server/l2mv/governance.js');
-    S2 = await H.boot('V16LLM', { env: { MB_MV_ASSISTANT_CHAT: '1' } }); // 灰度开：LLM 端点仍不可达
+    S2 = await H.boot('V16LLM', { env: Object.assign({}, CREDITS_ON, { MB_MV_ASSISTANT_CHAT: '1' }) }); // 灰度开：LLM 端点仍不可达
   });
   after(async () => {
     if (S) await S.close();

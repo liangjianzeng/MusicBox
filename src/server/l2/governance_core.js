@@ -8,6 +8,7 @@
 'use strict';
 const U = require('../core/util');
 const store = require('../core/store');
+const CG = require('../core/credits_gate');
 
 // 字段长度真源见 core/fields.js（此处转出不改历史引用路径）。
 const FIELD_LIMITS = require('../core/fields').FIELD_LIMITS;
@@ -237,6 +238,13 @@ function fuseCheck(session, subject, cost, opts) {
   const threshold = base * FUSE_RATIO;
   const spent = Math.trunc(Number(opts.spentResolver ? opts.spentResolver(subject) : 0) || 0);
   if (spent + extra > threshold) {
+    // 积分总开关（core/credits_gate.js 唯一判据）：熔断也是"按积分拦人"，关时放行且**绝不置 broken**
+    // —— 置了就是这一张票放过、这个会话往后一切请求都被拒，等于没关。spent/threshold 照算照记留痕。
+    if (CG.bypass({
+      scope: 'fuse.' + auditKind, userId: session.user_id, action: 'assistant_fuse',
+      cost: extra, balance: spent, refType: String((subject && subject.type) || ''), refId: subject && subject.id,
+      detail: { session_id: session.id, subject_id: session.subject_id, spent, extra, threshold, base: base },
+    })) return { ok: true, broken: false, bypassed: true, spent, extra, threshold };
     store.run("UPDATE chat_sessions SET status='broken' WHERE id=?", session.id);
     store.log(auditKind + '.fuse', { session_id: session.id, subject_id: session.subject_id, user_id: session.user_id, spent, extra, threshold });
     return { ok: false, broken: true, spent, extra, threshold };

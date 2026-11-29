@@ -10,6 +10,7 @@ const U = require('../core/util');
 const lex = require('../rules/mv_lexicon');
 const budget = require('../rules/mv_budget');
 const AC = require('../core/appconfig');
+const CG = require('../core/credits_gate');
 
 const MV = config.mv;
 const TICKET_TTL_MS = 60000; // 确认票 TTL 60s（契约 v2.14）
@@ -291,6 +292,13 @@ function fuseCheck(session, project, cost) {
   const committed = reservationTotal(ctx.assistant_ticket_committed);
   const spent = Math.max(Number(project.credits_cost) || 0, Math.max(0, Number(ctx.assistant_est_spent) || 0) + reserved + committed);
   if (spent + extra > threshold) {
+    // 积分总开关（core/credits_gate.js 唯一判据）：关时放行，且**不置 session broken**（置了等于没关 ——
+    // 该会话后续一切请求都会被直接拒）。spent/threshold 照算照记，日后开回来做积分验证时可比对。
+    if (CG.bypass({
+      scope: 'fuse.mv', userId: session.user_id, action: 'mv_assistant_fuse', cost: extra, balance: spent,
+      refType: 'mv_project', refId: project.id,
+      detail: { session_id: session.id, project_id: project.id, spent, extra, threshold },
+    })) return { ok: true, broken: false, bypassed: true, spent, extra, threshold };
     store.run("UPDATE mv_chat_sessions SET status='broken' WHERE id=?", session.id);
     store.log('mv.assistant.fuse', { session_id: session.id, project_id: project.id, user_id: session.user_id, spent, extra, threshold });
     return { ok: false, broken: true, spent, extra, threshold };

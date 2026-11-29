@@ -10,7 +10,11 @@ const FLAG_KEYS = ['mv', 'dsp', 'persona', 'assistant_chat', 'music_assistant', 
   // 伴创（契约 v5.5）：默认全关，随 P7 灰度开。createAgentMode 关时第 4 档位整个隐藏且 /v1/agent/* 一律 404
   'createAgentMode', 'agentWebSearch',
   // 复刻（契约 v5.7）：风格画像档。默认关 gray 0，模式照 v5.5.2 —— 关时 /v1/replica/* 一律 404、创建页第 4 档不出现
-  'replicaMode'];
+  'replicaMode',
+  // 积分总开关（2026-11-29）：唯一判据在 core/credits_gate.js，这里只是它的运营旋钮。
+  // on=1 且 gray=1 = 全员照旧校验；on=0 = 全员不校验（当前要求的默认，见 initDefaults）。
+  // 灰度语义与别的 key 一致：on=1 + gray=0.3 = 三成用户仍在校验（用于以后单独验证积分时放量）。
+  'creditsEnforced'];
 
 // 默认快照：取自 config.js（现网实值），运营后台改后写入 app_config
 function defaultBlob() {
@@ -111,6 +115,10 @@ function initDefaults() {
     if (k === 'createAgentMode' || k === 'agentWebSearch') { on = 0; gray = 0; }
     // 复刻（契约 v5.7.2）：同 fail-closed 模式，运营显式开了才出现在创建页
     if (k === 'replicaMode') { on = 0; gray = 0; }
+    // 积分总开关（2026-11-29）：种子**关**（当前要求：全部关闭积分验证）。
+    // gray 预置 1 是刻意的 —— 运营把 enabled 一拨就是"全员开回校验"，不必同时记得调灰度；
+    // 想灰度就把 gray 调小（0.2 = 先放两成人做积分单独验证）。enabled=0 时灰度是多少都不放行校验。
+    if (k === 'creditsEnforced') { on = 0; gray = 1; }
     store.run('INSERT OR IGNORE INTO feature_flags(key,enabled,grayscale,created_at,updated_at) VALUES(?,?,?,?,?)', k, on, gray, now, now);
   }
 }

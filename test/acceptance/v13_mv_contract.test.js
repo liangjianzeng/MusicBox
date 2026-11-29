@@ -13,6 +13,13 @@ const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 const H = require('./helpers.js');
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件的判词里就有「积分校验必须拦住」这一类（余额不足 400 / 预算护栏 402+paused / 助手熔断 409），
+// 它们钉的是开关**开**的那一侧，所以自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 缺省（关）下的对应判词 —— 「余额 0 也照样出票/派单/生成/试听、账照记、不退没扣过的钱」——
+// 在 test/acceptance/v50_credits_gate.test.js 里逐条钉死；两侧合起来才是完整的回归面。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 const MVlanes = require('../../src/server/lanes/index.js'); // 白盒读 server lane 表（V13 CI 断言 laneOf 路由）
 
 let S; // boot 上下文
@@ -56,7 +63,7 @@ async function toPreviewed(g, pid) {
 }
 
 describe('V13 MV 契约与账本（mock）', () => {
-  before(async () => { S = await H.boot('V13'); });
+  before(async () => { S = await H.boot('V13', { env: CREDITS_ON }); });
   after(async () => { if (S) await S.close(); });
 
   it('V13-① 派单幂等（契约 v2.8.1）：重复 shoot 返回同一 job、只扣一次；延期项继续 404', async () => {
@@ -728,8 +735,8 @@ const hoursAgoIso = (h) => new Date(Date.now() - h * 3600000).toISOString();
 describe('V13-⑰ 夜间档派发过滤（N1-5 · 架构 §8/契约 v2.18，mock）', () => {
   let D, N;
   before(async () => {
-    D = await H.boot('V13-nightDay', { env: { MB_MV_FORCE_DAY: '1' } }); // 强制窗口外（测试钩子，不受本机钟点影响）
-    N = await H.boot('V13-nightOn', { env: { MB_MV_FORCE_NIGHT: '1' }, noFakeExecutor: true }); // 强制窗口内（自持执行器观测领单序）
+    D = await H.boot('V13-nightDay', { env: Object.assign({}, CREDITS_ON, { MB_MV_FORCE_DAY: '1' }) }); // 强制窗口外（测试钩子，不受本机钟点影响）
+    N = await H.boot('V13-nightOn', { env: Object.assign({}, CREDITS_ON, { MB_MV_FORCE_NIGHT: '1' }), noFakeExecutor: true }); // 强制窗口内（自持执行器观测领单序）
   });
   after(async () => { if (D) await D.close(); if (N) await N.close(); });
 
@@ -776,7 +783,7 @@ describe('V13-⑰ 夜间档派发过滤（N1-5 · 架构 §8/契约 v2.18，mock
 
 describe('V13-⑱ takes TTL sweep（N1-5 · 架构 §8，mock，MB_SWEEP_MS=1000 加速）', () => {
   let S2;
-  before(async () => { S2 = await H.boot('V13-ttl', { env: { MB_SWEEP_MS: '1000' } }); });
+  before(async () => { S2 = await H.boot('V13-ttl', { env: Object.assign({}, CREDITS_ON, { MB_SWEEP_MS: '1000' }) }); });
   after(async () => { if (S2) await S2.close(); });
 
   it('V13-⑱ 仅 老+未引用+项目ready满72h 才清（行+文件）；best take/新 take/新项目/未ready 全存活；无主产物随清+审计一条', async () => {
@@ -828,7 +835,7 @@ describe('V13-⑱ takes TTL sweep（N1-5 · 架构 §8，mock，MB_SWEEP_MS=1000
 
 describe('V13-⑲ lane 指标（N1-5 · 契约 v2.18 /healthz mv_metrics，mock）', () => {
   let S3;
-  before(async () => { S3 = await H.boot('V13-metrics'); });
+  before(async () => { S3 = await H.boot('V13-metrics', { env: CREDITS_ON }); });
   after(async () => { if (S3) await S3.close(); });
 
   it('V13-⑲ healthz.mv_metrics 形状 + 一次 mock compose 后 done 计数增长', async () => {

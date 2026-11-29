@@ -7,6 +7,7 @@ const store = require('./store');
 const bus = require('./bus');
 const U = require('./util');
 const AC = require('./appconfig');
+const CG = require('./credits_gate');
 const lanes = require('../lanes');
 
 const ACTIVE = ['queued', 'leased', 'running'];
@@ -527,11 +528,16 @@ function completeMvClip(job, result, savedMap) {
     const credits = require('../api/credits');
     const cost = (AC.credits().mv || {}).lipsync || 0;
     let charged = false;
+    let lipBypassId = null; // 积分总开关关时 charge 放行留下的痕（没写扣分账），要挂到 lipsync job 上认账
     try {
-      if (cost > 0) { credits.charge(job.user_id, cost, 'mv_lipsync', 'mv_project', project.id); charged = true; }
+      if (cost > 0) {
+        const cr = credits.charge(job.user_id, cost, 'mv_lipsync', 'mv_project', project.id) || {};
+        charged = true;
+        lipBypassId = cr.bypass_id || null;
+      }
       store.run('UPDATE mv_projects SET credits_cost=credits_cost+? WHERE id=?', charged ? cost : 0, project.id);
       const win = shotWindow(project.id, shot);
-      enqueue({
+      const lr = enqueue({
         type: 'mv_lipsync',
         payload: { project_id: project.id, shot_id: shot.id, take_id: takeId, video: videoRel, audio_master: (work && work.audio_master) || null, win, reroll: 0 },
         userId: job.user_id,
@@ -539,6 +545,7 @@ function completeMvClip(job, result, savedMap) {
         creditsCost: charged ? cost : 0,
         parentJobId: job.id,
       });
+      if (lipBypassId && !lr.idempotent) CG.linkJob(lipBypassId, lr.job.id);
       // 父任务转入"等待对口型"：延长租约，由清扫器看护（同 music→transcode 语义）
       store.run('UPDATE jobs SET status=?, progress=?, lease_expire_at=? WHERE id=?', 'running', 90, U.isoAfterMs(2 * config.engine.leaseMs), job.id);
       if (job.user_id) bus.jobProgress(job.user_id, job.id, 90, '对口型中');
@@ -716,16 +723,18 @@ function maybeAutoCompose(projectId) {
     }
     if (!budget.checkBudget(p, cost).ok) { store.log('mv.autocompose.budget', { project_id: p.id }); return false; }
     const credits = require('../api/credits');
-    try { credits.charge(p.user_id, cost, 'mv_compose', 'mv_project', p.id); }
+    let acBypassId = null; // 积分总开关关时：放行不扣分，但 compose job 要挂上这条留痕（失败时不许退没扣过的钱）
+    try { acBypassId = (credits.charge(p.user_id, cost, 'mv_compose', 'mv_project', p.id) || {}).bypass_id || null; }
     catch (e) { store.log('mv.autocompose.skip', { project_id: p.id, reason: String((e && e.code) || e) }); return false; }
     const work = p.work_id ? store.get('SELECT audio_master,title FROM works WHERE id=?', p.work_id) : null;
     store.run("UPDATE mv_projects SET credits_cost=credits_cost+?, status='composing', updated_at=? WHERE id=?", cost, U.nowIso(), p.id);
     try {
-      enqueue({
+      const cr = enqueue({
         type: 'mv_compose',
         payload: { project_id: p.id, takes, audio_master: (work && work.audio_master) || null, title: lex.sanitize(p.title || (work && work.title) || 'MV') },
         userId: p.user_id, idemKey, creditsCost: cost,
       });
+      if (acBypassId && !cr.idempotent) CG.linkJob(acBypassId, cr.job.id);
     } catch (e) {
       credits.refund(p.user_id, cost, 'mv_project', p.id);
       store.run('UPDATE mv_projects SET credits_cost=MAX(0,credits_cost-?), status=?, updated_at=? WHERE id=?', cost, 'shooting', U.nowIso(), p.id);
@@ -959,6 +968,10 @@ function requeueOrFail(job, code, message) {
     if (!(job.credits_cost > 0) || !job.user_id) return { refunded: false };
     const zeroed = store.run('UPDATE jobs SET credits_cost=0 WHERE id=? AND credits_cost>0', job.id);
     if (zeroed.changes !== 1) return { skipped: '费用已由他人清零（退款责任已认领）', refunded: false };
+    // 积分总开关（core/credits_gate.js）关着时，这个 job 的 credits_cost 可能是"记了账但从没真扣过"的那一类
+    // （派单时余额不足被放行）。照退就是凭空造钱 —— 按 job_id 认 credit_bypass 留痕，命中就跳过账本写入；
+    // credits_cost 的 CAS 清零照做、审计照记，账本 Σdelta==balance 不受影响。开关开着时这里恒 false。
+    if (CG.takeRefundSuppressionByJob(job.id, job.user_id)) return { skipped: '该 job 的扣分当初被开关放行（未曾真实扣分），退款已抑制', refunded: false };
     const bal = store.refundOnce(job.user_id, job.credits_cost, 'job', job.id);
     if (bal === null) return { skipped: '该 job 的退款已存在（查重命中）', refunded: false };
     const fp = U.jparse(job.payload, {}) || {};

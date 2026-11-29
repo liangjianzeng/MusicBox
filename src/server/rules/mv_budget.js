@@ -4,6 +4,7 @@ const config = require('../config');
 const store = require('../core/store');
 const U = require('../core/util');
 const AC = require('../core/appconfig');
+const CG = require('../core/credits_gate');
 
 const MV = config.mv;
 const OVER_RATIO = 1.2; // 超预算 120% → 暂停（S10）
@@ -15,10 +16,21 @@ function budgetOf(project) {
 
 // 预算核验：cost(已花)+extraCost > budget×1.2 → 置 paused=1（仅人工经 PATCH budget_credits 恢复）+ 审计
 // 返回 {ok, paused}；ok=false 表示应拒绝本次计费派单（402 BUDGET_EXCEEDED）
+// 积分总开关（core/credits_gate.js 唯一判据，2026-11-29）：这条也是"按积分拦人"的闸门，关时必须一起让路。
+// 让路的写法有讲究：**不置 paused**（置了就是"这一单放过、下一单被 ok=false 拦死"，等于没关），
+// 但 spent/extra/budget 整包进留痕 —— 以后开回来做积分单独验证时，"本来该在第几单暂停"仍可逐条核对。
 function checkBudget(project, extraCost) {
   const budget = budgetOf(project);
   const spent = Number(project.credits_cost) || 0;
   const extra = Math.max(0, Math.trunc(Number(extraCost) || 0));
+  // 「今天会不会拦」的两种情形：已 paused，或本单把花费顶过 120%。闸门只在真要拦时问一句，
+  // 放行时**不置 paused**（置了就是"这一单放过、下一单被 ok=false 拦死"，等于没关）。
+  const wouldBlock = !!project.paused || spent + extra > budget * OVER_RATIO;
+  if (wouldBlock && CG.bypass({
+    scope: 'mv.budget', userId: project.user_id, action: 'budget_check', cost: extra, balance: spent,
+    refType: 'mv_project', refId: project.id,
+    detail: { spent, extra, budget, was_paused: !!project.paused, threshold: budget * OVER_RATIO },
+  })) return { ok: true, paused: false, bypassed: true };
   if (!project.paused && spent + extra > budget * OVER_RATIO) {
     store.run('UPDATE mv_projects SET paused=1, updated_at=? WHERE id=?', U.nowIso(), project.id);
     store.log('mv.budget.pause', { project_id: project.id, user_id: project.user_id, spent, extra, budget });

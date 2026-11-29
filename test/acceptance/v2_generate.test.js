@@ -9,10 +9,17 @@ const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const H = require('./helpers.js');
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件的判词里就有「积分校验必须拦住」这一类（余额不足 400 / 预算护栏 402+paused / 助手熔断 409），
+// 它们钉的是开关**开**的那一侧，所以自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 缺省（关）下的对应判词 —— 「余额 0 也照样出票/派单/生成/试听、账照记、不退没扣过的钱」——
+// 在 test/acceptance/v50_credits_gate.test.js 里逐条钉死；两侧合起来才是完整的回归面。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 let S;
 
 describe('V2 生成闭环', () => {
-  before(async () => { S = await H.boot('V2'); });
+  before(async () => { S = await H.boot('V2', { env: CREDITS_ON }); });
   after(async () => { if (S) await S.close(); });
 
   it('V2-① 同参数并发 5 请求 → 只建 1 个 job + 4 个 idempotent，且不重复扣分（契约 §2 幂等键）', async () => {

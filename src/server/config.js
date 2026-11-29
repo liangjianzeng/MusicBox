@@ -49,6 +49,10 @@ const config = {
     extend: envInt('MB_CREDIT_EXTEND', 20),
     cover: envInt('MB_CREDIT_COVER', 20),
     dsp: envInt('MB_CREDIT_DSP', 5),
+    // 积分总开关的**环境变量总闸**（唯一判据在 core/credits_gate.js，这里只收原值）。
+    // 三态：未设=交给运营 feature key creditsEnforced（其种子默认关）；1/0=硬闸，运营改不动。
+    // 存原值而不是布尔：判据要把"是谁定的"如实打进留痕与启动日志，'ture' 这种错值不能被吞成 false。
+    enforcedEnv: envStr('MB_CREDITS_ENFORCED', null),
   },
   // —— 生成参数边界 ——
   gen: { sec_min: 15, sec_max: 240, sec_default: 45, count_min: 1, count_max: 4, count_default: 3 },
