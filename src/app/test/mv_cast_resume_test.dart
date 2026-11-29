@@ -7,6 +7,10 @@
 // ② character.name 不许再塞歌名 —— 它是身份不是长相，服务端会把它拼进画面提示词，
 //    模型只能把「中性 · 候选1」当字幕烧在定妆照左上角（两轮真机都复现）。
 // 纪律：跑真 Notifier + provider 覆盖，断言打在"真发了几次 createJob / 真发出去的 body"上。
+//
+// 破坏控制（2026-11-29 补做，实测）：把 lib 两个文件回退到修复前，本文件 5 条里
+// **⑥、⑥b、⑦ 三条红**（+2 −3），还原即全绿 —— 首轮提交消息只写了"⑥⑦ 红"，少报一条，
+// 以这里为准。V51-⑨ 另测：把派发条件里的 changed 摘掉它当场红（+4 −1）。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
