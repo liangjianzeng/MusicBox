@@ -44,8 +44,11 @@ async function newGuestWithGen(count) {
 
 describe('V25 账本与状态机一致性', () => {
   before(async () => {
-    // 关掉内置假执行器（要自己控制租约归属）；把 sweep 加速，让租约回收与不变量巡检在秒级发生
-    S = await H.boot('V25', { noFakeExecutor: true, env: { MB_SWEEP_MS: '500', MB_CREDIT_AUDIT_TICKS: '1' } });
+    // 关掉内置假执行器（要自己控制租约归属）；把 sweep 加速，让租约回收与不变量巡检在秒级发生。
+    // MB_CREDITS_ENFORCED=1：本套件的判词（同参并发只有一行扣分、双 fail 只退一次）断的是
+    // "钱真的在动"那一侧的 CAS/查重机器 —— 开关关着时压根不写扣分/退款账，判词会集体空转。
+    // 关侧的资损判词（没扣过的钱不许退）在 v50_credits_gate.test.js（B⑤⑩⑪）。
+    S = await H.boot('V25', { noFakeExecutor: true, env: { MB_SWEEP_MS: '500', MB_CREDIT_AUDIT_TICKS: '1', MB_CREDITS_ENFORCED: '1' } });
   });
   after(async () => {
     if (S) await S.close();

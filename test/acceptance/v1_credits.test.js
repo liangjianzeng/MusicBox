@@ -20,8 +20,17 @@ function sumDelta(ledger) {
   return ledger.rows.reduce((s, r) => s + r.delta, 0);
 }
 
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件的判词就是"积分照扣"那一侧：默认 count=3 扣 45、幂等不双扣、fail→自动全额 refund、
+// 跨日 expire+refill。开关关着时这些一笔都不该扣（v5.10.10），断言会集体落空 —— 它们钉的是
+// 开关**开**的那一侧，所以自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// （b8bbdba 把缺省翻成"关"时漏改了本文件：当时 charge() 只在余额不足那一支问闸门，余额够的人
+// 照样被真扣，于是这些判词在缺省下"看起来还是绿的" —— 那是 bug 替它们兜的绿，不是行为对。）
+// 缺省（关）下的对应判词在 test/acceptance/v50_credits_gate.test.js（B②⑨⑩⑪）逐条钉死。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
+
 describe('V1 账号与账本', () => {
-  before(async () => { S = await H.boot('V1'); });
+  before(async () => { S = await H.boot('V1', { env: CREDITS_ON }); });
   after(async () => { if (S) await S.close(); });
 
   it('V1-① 新游客初始余额=50 且 is_guest=true（契约 §1 每日免费积分 50）', async () => {

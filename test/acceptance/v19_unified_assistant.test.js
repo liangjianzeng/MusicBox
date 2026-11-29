@@ -95,7 +95,10 @@ function titleTicket(ctx, guest, workId, title) {
 
 describe('V19 统一创作助手（mock-only）', () => {
   before(async () => {
-    S = await H.boot('V19', { noFakeExecutor: true });
+    // S（付费动作内核那一侧）显式 MB_CREDITS_ENFORCED=1：V19-⑨⑩⑪ 断「confirm 复用唯一扣费/派单
+    // 且不重放」——钱不真的动就验不出"唯一/不重放"；开关关着时那些扣分一笔都不写。
+    // OFF 上下文只验 assistant_core 关闭时的 404，不经手钱，保持缺省。关侧资损判词见 v50_credits_gate。
+    S = await H.boot('V19', { noFakeExecutor: true, env: { MB_CREDITS_ENFORCED: '1' } });
     adminToken = await loginAdmin(S);
     OFF = await H.boot('V19OFF', { noFakeExecutor: true });
     const offToken = await loginAdmin(OFF);

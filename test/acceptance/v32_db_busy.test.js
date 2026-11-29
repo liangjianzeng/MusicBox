@@ -18,8 +18,13 @@ const ledgerSum = (userId) => S.db.all('SELECT COALESCE(SUM(delta),0) s FROM cre
 const balance = async (token) => (await S.credits(token)).balance;
 
 let S;
+// —— 积分总开关（2026-11-29，core/credits_gate.js）——
+// 本套件判词里有"锁释放后重试成功且**账目配对**"这一类：开关关着时那一笔压根不写扣分/退款账，
+// "配对"就无从谈起。它们钉的是开关**开**的那一侧，自举时显式 MB_CREDITS_ENFORCED=1 把今天的行为要回来。
+// 关侧的资损判词（不退没扣过的钱）在 test/acceptance/v50_credits_gate.test.js。
+const CREDITS_ON = { MB_CREDITS_ENFORCED: '1' };
 describe('V32 数据库并发写冲突（SERVICE_BUSY 而非 500）', () => {
-  before(async () => { S = await H.boot('V32', { env: { MB_SWEEP_MS: '5000' } }); });
+  before(async () => { S = await H.boot('V32', { env: { MB_SWEEP_MS: '5000', ...CREDITS_ON } }); });
   after(async () => { if (S) await S.close(); });
 
   it('V32-① 写锁被长期持有时，扣钱+派单必须回可重试的 503，且一分钱都不能扣', async () => {

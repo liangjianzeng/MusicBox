@@ -79,7 +79,10 @@ function assertCatalogClosed(features) {
 
 describe('V38 复刻（风格画像）与翻唱入口', () => {
   before(async () => {
-    S = await H.boot('V38', {});
+    // MB_CREDITS_ENFORCED=1：V38-⑥「计费一致、Σdelta==balance」与 V38-⑩「cover 计费」断的是钱真的
+    // 在动那一侧（v5.7.8/v5.7.11 的口径）；开关关着时这些扣分一笔都不写，判词空转。
+    // 关侧（不扣不拦、不退没扣过的钱）由 test/acceptance/v50_credits_gate.test.js 钉死。
+    S = await H.boot('V38', { env: { MB_CREDITS_ENFORCED: '1' } });
     S.executor.transcodeMode = 'real'; // 见文件头纪律第三条
     const lg = await S.api('POST', '/admin/login', { json: { username: 'admin', password: 'admin1234' } });
     adminToken = lg.json && lg.json.token;

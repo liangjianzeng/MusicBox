@@ -218,7 +218,7 @@ describe('V14 纯音乐 MV 全链（真机 · §6.1 文件划分 / §6.3 skip �
     for (const p of [await probeSparkComfy(), await probeLipsync(), probeFfmpeg()]) if (p) missing.push(p);
     PRE.missing = missing;
     PRE.ok = missing.length === 0;
-    S = await H.boot('V14'); // mock 烟雾上下文（CI 恒可用）
+    S = await H.boot('V14', { env: { MB_CREDITS_ENFORCED: '1' } }); // mock 烟雾上下文（CI 恒可用）。S3 断"先扣后派单"，钉的是积分校验**开**的那一侧（关侧见 v50_credits_gate）
   });
   after(async () => {
     if (S) await S.close();

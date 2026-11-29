@@ -71,7 +71,9 @@ function collectStrings(obj, prefix, out) {
 
 describe('V21 统一助手全场景（契约 v5.0）', () => {
   before(async () => {
-    S = await H.boot('V21', { noFakeExecutor: true });
+    // MB_CREDITS_ENFORCED=1：V21-③ 断「付费写开票 → confirm 真扣费派单且不重放」，钱必须真的在动
+    // 才验得出"不重放"；开关关着时那一笔不写扣分账，判词空转。关侧见 v50_credits_gate.test.js。
+    S = await H.boot('V21', { noFakeExecutor: true, env: { MB_CREDITS_ENFORCED: '1' } });
     adminToken = await loginAdmin(S);
   });
   after(async () => {
