@@ -275,3 +275,32 @@ String agentJobDoneReceipt({int? count}) {
   final n = count == null ? '' : '$count 条';
   return '后台回了话：这一批$n出完了，去作品那一侧能听到。';
 }
+
+// ── 派单那一跳本身失败（2026-11-29 小米13 `.ag7` 真机：按下「开始做」之后屏上什么都不留）──
+
+/// 「派单 / 出票」这一类**只发生在服务端**的动作在界面上的身份。
+///
+/// 它与 [kAgentJobToolName] 同族：都是**我们这一侧**的卡（不是模型的话，也不是服务器回的话），
+/// 所以要能被后来的真源改口、也要能在收起态常驻。引擎里没有这个工具名，它不上屏（§11.5）。
+const String kAgentDispatchToolName = 'dispatch';
+
+/// 按下主 CTA 之后那一跳没成时，那张卡的标题。状态字照旧由 [agentStepTruthLabel] 带。
+const String kAgentBriefDispatchLabel = '你确认的这份没交上去';
+
+/// 「这一步压根没机会发生」该点哪一档 —— **六档之内**，一个字不造。
+///
+/// 为什么不直接调 [agentStepTruth]：它的判序是 `!ok → failed` 在前，而"连不上"在六档里
+/// 有自己的那一档（[AgentStepTruth.offline]，念出来是「没连上，没办」）。把连不上硬塞进
+/// [AgentStepTruth.failed] 就是把"我们没把话递出去"说成"后台说没做成"—— 主语错位，
+/// 正是这一轮在修的那类谎。[online] 必须是端侧那套真在线判据（`sessionProvider.netOnline`
+/// + 常驻连通性），不许拿"抛了个异常"当断网的证据（今天刚拆掉"超时被当断网"那一类）。
+AgentStepTruth agentStepTruthNeverReached({required bool online}) =>
+    online ? AgentStepTruth.failed : AgentStepTruth.offline;
+
+/// 派单那一跳失败时那条回执（配合常驻的那张卡；它是**我们自己的句子**，按固定 id 落，
+/// 后来真源到了可以由 `_upsertReceipt` 改口，不会贴出第二条）。
+String agentBriefDispatchReceipt({required bool online}) => online
+    ? '这份没交上去：我按下「开始做」之后没把话递到后台，后台没接到活，也就没有任务在跑。'
+        '你再点一次那颗钮，或者点「重试」—— 这一下得你来按，我不会自己偷偷发第二遍。'
+    : '这会儿连不上服务器，你确认的这份没交出去：后台压根没接到它，没有任务在跑。'
+        '连上之后再点一次那颗钮就行。';

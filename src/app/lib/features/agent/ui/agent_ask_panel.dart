@@ -28,11 +28,18 @@ class AgentAskPanel extends StatelessWidget {
     required this.state,
     required this.controller,
     this.maxQuestions = kAgentAskBudget,
+    this.cardKeys,
   });
 
   final AgentUiState state;
   final AgentUiController controller;
   final int maxQuestions;
+
+  /// 页面要把"第一道还没答的题"滚到眼前时借的把手（缺陷 C，见 `agent_cocreate_page`）。
+  ///
+  /// 只是把每题那张卡的 key 换成页面持有的 [GlobalKey]，卡本体、题干、选项、回显、
+  /// 跳过钮一个字都不动；不传就还是原来那颗 `ValueKey('ask_<q_idx>')`。
+  final Map<int, GlobalKey>? cardKeys;
 
   /// 没给引导语时的区头（沿用原来那三个字，不新造说法）。
   static const String _fallbackHead = '先定这几件事';
@@ -51,7 +58,7 @@ class AgentAskPanel extends StatelessWidget {
         const SizedBox(height: 8),
         for (var i = 0; i < qs.length; i++) ...[
           AgentAskCard(
-            key: ValueKey('ask_${qs[i].qIdx}'),
+            key: cardKeys?[qs[i].qIdx] ?? ValueKey('ask_${qs[i].qIdx}'),
             // 重复的说明行在这儿剥掉（见文件头第 2 条），题干与选项一个字不动。
             question: _lean(qs[i], lead),
             selectedIdx: state.answers[qs[i].qIdx],

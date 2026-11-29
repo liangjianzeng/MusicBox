@@ -438,6 +438,39 @@ class _AgentStepFlowState extends State<AgentStepFlow> {
     return best;
   }
 
+  /// 收起态除了"最近有动静的那一条"，还要**常驻**这一批的终态行。
+  ///
+  /// 为什么要有这个"钉住"（2026-11-29 小米13 `.ag7` 真机，`tmp/evidence/mi13-ag7/`）：
+  /// 上一版把 job 的终态接到了真源，state 里是对的 —— 真机屏上却什么都没有。
+  /// 因为收起态只摆 `_latestIndex` 那**一条**：job 定性之后，只要屏上还有别的东西动过
+  /// （模型又起一步、下一条工具卡回了话），那条失败就被挤进「刚才 N 步 · 看」里面。
+  /// 取证那几张 `71/72/73-r5-failed*.png` 收起态什么都没，`75-r5-receipt-expanded.png`
+  /// 是**误点「看」**才拍到的 —— "点一下才看得见"不叫看得见。
+  ///
+  /// 只钉 `job` 这一族、且**真源已经定性**的那条：
+  ///  · `working` 不钉 —— 那条本来就是最新一条，而且"还没问着"挂成一条常驻状态，
+  ///    等于把我们自己的没问着说成后台的进度（与 V46-④ 那条红线同一条调子）；
+  ///  · 只钉**最后**一批：连着派两批时屏上说最近那一批，更早的仍在折叠清单里；
+  ///  · `toolName == kAgentJobToolName` 是硬条件 —— 模型自己那堆步骤卡（library.search 之流）
+  ///    各自被 `TurnStarted` 标过的"没等到结果"是合法状态，不许借这条通道常驻。
+  AgentStep? get _pinned {
+    for (var i = widget.steps.length - 1; i >= 0; i--) {
+      final s = widget.steps[i];
+      if (s.toolName != kAgentJobToolName) continue;
+      switch (s.truth) {
+        case AgentStepTruth.failed:
+        case AgentStepTruth.offline:
+        case AgentStepTruth.serverDone:
+          return s; // 真源定过性的那一条（成了 / 没办成 / 没连上，没办）
+        case AgentStepTruth.working:
+        case AgentStepTruth.none:
+        case AgentStepTruth.localOnly:
+          return null; // 最近这一批还没定性：不钉，见上面第二条
+      }
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final steps = widget.steps;
@@ -450,6 +483,7 @@ class _AgentStepFlowState extends State<AgentStepFlow> {
     final keys = _observe(steps);
     final n = steps.length;
     final latest = steps[_latestIndex(steps, keys)];
+    final pinned = _pinned;
     // 只有一条时没什么可折叠的：不摆那行「刚才 1 步 · 看」糊用户。
     // 但一旦是展开态就必须留着那行 —— 展开着却没了「收起」，等于把人关在里面。
     final foldable = n > 1 || _expanded;
@@ -466,8 +500,12 @@ class _AgentStepFlowState extends State<AgentStepFlow> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 收起态：只这一条。展开态：整份列表（下面那组），这条就不再单独占一位。
-            if (!_expanded) AgentStepTile(step: latest),
+            // 收起态：常驻的那一条（如果有）+ 最近有动静的那一条；展开态：整份列表（下面那组）。
+            // 两条是同一条时只摆一次（`_pinned` 与 `latest` 去重），不许并排出现两遍。
+            if (!_expanded) ...[
+              if (pinned != null && pinned.id != latest.id) AgentStepTile(step: pinned),
+              AgentStepTile(step: latest),
+            ],
             if (foldable) _foldLine(n),
             if (_expanded)
               for (final s in steps) AgentStepTile(step: s),

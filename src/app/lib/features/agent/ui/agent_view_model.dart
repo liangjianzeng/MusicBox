@@ -370,6 +370,11 @@ abstract class AgentJobWatchCapableSession {
 String agentJobStepId(String jobId) => 'agent-job:$jobId';
 String agentJobReceiptId(String jobId) => 'agent-job-receipt:$jobId';
 
+/// 拍板那一步（派单那一跳）在界面上的固定身份 —— 与上面那两个同一套规矩：
+/// **固定 id** 才能被后来的真源改口，也才谈得上"屏上常驻的那一条到底是哪一条"。
+const String kAgentBriefDispatchStepId = 'agent-brief-dispatch';
+const String kAgentBriefDispatchReceiptId = 'agent-brief-dispatch-receipt';
+
 /// 端侧引擎的会话接口（唯一依赖面）。
 abstract class AgentSession {
   Stream<AgentEvent> get events;
@@ -1011,6 +1016,83 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   int _jobPolls = 0;
   bool _syncingJobs = false;
 
+  // ── 预算用尽之后的"重挂"通道（2026-11-29 小米13 `.ag7` 真机第三条吞没路径）──────
+  //
+  // 旧写法是 `_jobPolls >= _jobPollMax ⇒ _jobTimer?.cancel()` 然后就**再也没有然后**：
+  // 网络恢复了没人再去问一句，用户又问了一句也没人去问，那条「正在办」就这么停在屏上。
+  // 这里保留预算概念（问满就停手，绝不靠常驻轮询换"看得见"），只补"什么时候可以再问一轮"：
+  //  · **真在线判据从"连不上"翻回"连得上"** —— 判据沿用注入的那一颗
+  //    （root_shell 的 `sessionProvider.netOnline && connectivityProvider`），端侧不自己造
+  //    "看起来在线"；那颗判据读的是**本地**状态，看门狗读它不打网络，谈不上烧电；
+  //    必须是个**翻转**：判据一直说在线、任务却一直不终态，那不是网络的事，再敲服务端也
+  //    不改变任何事实（与"问满停手不宣判"同一条调子）。
+  //  · **用户在这屏上有动静**（发言 / 拍板 / 点票 / 答题）—— 他还在等这一批的下文。
+  // 节流：只在"已经饿着"时挂看门狗，起盯后立刻摘掉；用户动静也只在饿着时才起盯一次，
+  // 于是最坏情况是"每隔 `_reviveEvery` 问一轮预算"，不是连点把轮询打满。
+  bool _jobStarved = false;
+  Timer? _reviveTimer;
+  bool? _lastOnlineSeen;
+  static const Duration _reviveEvery = Duration(seconds: 20);
+
+  /// 这条盯梢现在到底挂没挂着（自检与测试读它 —— "修好了却没人调用"那一类缺陷的收尾判词）。
+  bool get jobWatchArmed => _jobTimer != null;
+
+  /// 预算用尽、还有没定性的任务在等恢复。
+  bool get jobWatchStarved => _jobStarved;
+
+  /// 起盯（或续盯）一轮：把轮询表挂上，预算清零。没这条通道就明说没有，绝不凭空轮询。
+  void _armJobWatch() {
+    if (_jobWatch == null) return;
+    if (_watchedJobs.isEmpty) {
+      _stopRevive();
+      _jobStarved = false;
+      return;
+    }
+    _stopRevive();
+    _jobTimer?.cancel();
+    _jobPolls = 0;
+    _jobStarved = false;
+    _jobTimer = Timer.periodic(_jobPollEvery, (_) => syncJobsOnce());
+  }
+
+  /// 问满停手：摘表，但**记下还欠着谁**，并挂上只看本地判据的看门狗等恢复。
+  void _starveJobWatch() {
+    _jobTimer?.cancel();
+    _jobTimer = null;
+    if (_watchedJobs.isEmpty) {
+      _stopRevive();
+      _jobStarved = false;
+      return;
+    }
+    _jobStarved = true;
+    if (_reviveTimer == null) {
+      _lastOnlineSeen = null; // 新一轮：从"没读到过"开始，只有翻转才算恢复
+      _reviveTimer = Timer.periodic(_reviveEvery, (_) => _reviveTick());
+    }
+  }
+
+  void _stopRevive() {
+    _reviveTimer?.cancel();
+    _reviveTimer = null;
+    _lastOnlineSeen = null;
+  }
+
+  void _reviveTick() {
+    if (!_jobStarved || _watchedJobs.isEmpty) {
+      _stopRevive();
+      return;
+    }
+    final up = _online(); // 本地判据：读它不打网络，不构成额外耗电
+    final prev = _lastOnlineSeen;
+    _lastOnlineSeen = up;
+    if (prev == false && up) _armJobWatch();
+  }
+
+  /// 用户有动静 ⇒ 若上一轮预算已经问满，就再起一轮（不重置正在跑的那一轮）。
+  void _nudgeJobWatch() {
+    if (_jobStarved && _watchedJobs.isNotEmpty) _armJobWatch();
+  }
+
   /// 接线锁：这条通道到底挂上没有（测试与接线自检都读它 —— "修好了却没人调用"是这一类
   /// 缺陷最省钱的收尾判词，MV 那边 V46-⑥ 用同一招钉过）。
   bool get watchesJobs => _jobWatch != null;
@@ -1020,6 +1102,8 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     _sub?.cancel();
     _jobTimer?.cancel();
     _jobTimer = null;
+    _reviveTimer?.cancel();
+    _reviveTimer = null;
     _watchedJobs.clear();
     super.dispose();
   }
@@ -1045,10 +1129,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
       );
     }
     _watchedJobs.add(jobId);
-    if (_jobWatch == null) return; // 没这条通道就明说没有：只留这张卡，绝不凭空轮询。
-    _jobPolls = 0;
-    _jobTimer?.cancel();
-    _jobTimer = Timer.periodic(_jobPollEvery, (_) => syncJobsOnce());
+    _armJobWatch(); // 没这条通道就明说没有：只留这张卡，绝不凭空轮询。
   }
 
   /// 问一遍手上还没定性的任务（真源 `GET /v1/jobs/:id`）。
@@ -1077,10 +1158,8 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     } finally {
       _syncingJobs = false;
       _jobPolls++;
-      if (_jobPolls >= _jobPollMax) {
-        _jobTimer?.cancel();
-        _jobTimer = null;
-      }
+      // 问满停手（继续敲服务端不改变任何事实），但**留一条回来的路**：见 `_starveJobWatch`。
+      if (_jobPolls >= _jobPollMax) _starveJobWatch();
     }
     if (jobId == null || snap == null) return;
     _applyJobTerminal(jobId, snap);
@@ -1092,6 +1171,8 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     if (_watchedJobs.isEmpty) {
       _jobTimer?.cancel();
       _jobTimer = null;
+      _stopRevive();
+      _jobStarved = false;
     }
     final failed = snap.failed;
     // `online: true` 不是放宽判据：这条读数本身就是刚从服务器取回来的 ——
@@ -1150,6 +1231,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   Future<bool> send(String text, {bool echoUser = true}) async {
     final t = text.trim();
     if (t.isEmpty || state.busy) return false;
+    _nudgeJobWatch(); // 用户开口了 = 他还在等这一批的下文，问满过也该再去问一句真源
     if (echoUser) _push(AgentEntryRole.user, t);
     _lastUserText = t;
 
@@ -1228,6 +1310,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   /// 选项作答：本地立刻回显（不等网络），再落服务端。
   Future<void> selectOption(int qIdx, int optionIdx, {bool silent = false}) async {
     if (state.askLocked) return;
+    _nudgeJobWatch();
     state = state.copyWith(
       answers: <int, int>{...state.answers, qIdx: optionIdx},
       skipped: state.skipped.difference({qIdx}),
@@ -1244,6 +1327,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   /// 跳过 = 按推荐答案填（方案 §1.4 标准档同款语义），界面上要说清"用推荐的"。
   Future<void> skipQuestion(int qIdx) async {
     if (state.askLocked) return;
+    _nudgeJobWatch();
     state = state.copyWith(
       skipped: <int>{...state.skipped, qIdx},
       phase: AgentPhase.awaitingAnswer,
@@ -1271,6 +1355,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   Future<void> confirmBrief() async {
     final gate = state.confirmGate;
     if (!gate.enabled || state.busy) return;
+    _nudgeJobWatch(); // 用户又来拍一次板 = 还在等这一批，问满过就再起一轮
     // 离线时这颗钮点下去**办不成任何事**（出票、派单全在服务端）。那就明说没发出去，
     // 并且不许把"拍过板"这件事偷偷记下来 —— 否则恢复在线后那一趟会拿着一次
     // 用户根本没真正按成的授权直接开工。
@@ -1310,6 +1395,9 @@ class AgentUiController extends StateNotifier<AgentUiState> {
         phase: AgentPhase.idle,
         askLocked: started,
       );
+      // 这一次真交上去了（建出任务或长出票）⇒ 上一回"没交上去"那条常驻卡就过期了：
+      // 撤掉它，否则屏上会并排挂着"没交上去"与"已排队"两句自相矛盾的话。
+      if (started || ticketed) _clearBriefDispatchFailure();
       // 这句也是**我们自己的回执**：用 job 编号做键落，终态到来时 `_upsertReceipt` 才改得动它。
       // 真机上正是这一句在 job 已经 `failed` 之后还挂着「做好我会在这里放出来」（V60 的现场）。
       final receiptJobId = started ? (state.ticket?.jobId ?? '').trim() : '';
@@ -1329,14 +1417,63 @@ class AgentUiController extends StateNotifier<AgentUiState> {
       );
     } catch (_) {
       state = state.copyWith(confirming: false, phase: AgentPhase.idle);
-      _fail('这份没交上去，检查网络后点「重新提交」');
+      // 这一跳抛了 = **用户拍过板的那一步没递出去**。以前这里只留一条 error 行就完事：
+      // 网络瞬断那一下，屏上连"我按过开始做"这个痕迹都没有（真机 71/72/73 那屏什么都没有
+      // 的三条成因之一）。现在按 job 那张卡的同一套做法留两条痕：
+      //  · 一张**常驻**步骤卡（收起态就在屏上，见 `AgentStepFlow` 的常驻位）；
+      //  · 一条按固定 id 落的回执 —— 后来真源到了，`_upsertReceipt` 改的是同一条。
+      // 状态字仍走 `agent_offline_copy` 那六档：判据说连不上 ⇒ 没连上，没办；
+      // 判据说在线却没办成 ⇒ 没办成。端侧不自己造"看起来在线"，也不拿异常猜断网。
+      _recordBriefDispatchFailure();
+      // `keepText` 不能省：这句原话留着，「重试」点下去重发的就是**同一次确认**，
+      // 不许把用户已经打过的字吞掉（离线不许吞输入，今天定过）。
+      _fail('这份没交上去，检查网络后点「重新提交」', keepText: kAgentConfirmUtterance);
     }
+  }
+
+  /// 派单那一跳失败后留下的那条**常驻**痕迹（步骤卡 + 可改口的回执）。
+  ///
+  /// 用固定 id（不按时间戳）：同一次拍板反复失败只会有这一条，改口而不是堆叠。
+  void _recordBriefDispatchFailure() {
+    final up = _online();
+    final step = AgentStep(
+      id: kAgentBriefDispatchStepId,
+      label: kAgentBriefDispatchLabel,
+      state: AgentStepState.skipped,
+      truth: agentStepTruthNeverReached(online: up),
+      toolName: kAgentDispatchToolName,
+    );
+    final i = state.steps.indexWhere((s) => s.id == kAgentBriefDispatchStepId);
+    final next = <AgentStep>[...state.steps];
+    if (i < 0) {
+      next.add(step);
+    } else {
+      next[i] = step;
+    }
+    state = state.copyWith(steps: next);
+    _upsertReceipt(
+      kAgentBriefDispatchReceiptId,
+      agentBriefDispatchReceipt(online: up),
+    );
+  }
+
+  /// 后来这一次真交上去了 ⇒ 撤掉那条"没交上去"（它是上一回的真相，不是这一次的）。
+  void _clearBriefDispatchFailure() {
+    if (!state.steps.any((s) => s.id == kAgentBriefDispatchStepId) &&
+        !state.entries.any((e) => e.id == kAgentBriefDispatchReceiptId)) {
+      return;
+    }
+    state = state.copyWith(
+      steps: state.steps.where((s) => s.id != kAgentBriefDispatchStepId).toList(),
+      entries: state.entries.where((e) => e.id != kAgentBriefDispatchReceiptId).toList(),
+    );
   }
 
   Future<void> confirmTicket(String id) => _runTicket(id, true);
   Future<void> denyTicket(String id) => _runTicket(id, false);
 
   Future<void> _runTicket(String id, bool yes) async {
+    _nudgeJobWatch();
     final g = _tickets;
     if (g == null) {
       // 票面通道没接上 = 这颗钮按下去**什么都不发生**。那正是"用户点完了所有能点的、
@@ -1660,21 +1797,26 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           _workStarted = true;
           _workCount = count;
         }
-        if (!state.confirming) {
-          // 这条是我们自己的回执（不是服务器的话），所以它**必须**能被后来的真源改口 ——
-          // 用固定 id 落，终态到来时 `_upsertReceipt` 才能改这一条而不是再贴一条。
-          // 真机上它就是被 `_push` 贴成一去不回的历史，才停在「正在排队」两分钟。
-          _upsertReceipt(
-            jobId != null && jobId.isNotEmpty
-                ? agentJobReceiptId(jobId)
-                : 'e${_entrySeq++}',
-            jobId != null && jobId.isNotEmpty
-                ? '已经开始做了：${count == null ? '正在排队' : '$count 条候选正在排队'}，好了我会放在这里等你听。'
-                : ((reply?.trim().isNotEmpty ?? false)
-                    ? agentHuman(reply!)
-                    : '这一步已经按你确认的办好了。'),
-          );
-        }
+        // 这条是我们自己的回执（不是服务器的话），所以它**必须**能被后来的真源改口 ——
+        // 用固定 id 落，终态到来时 `_upsertReceipt` 才能改这一条而不是再贴一条。
+        // 真机上它就是被 `_push` 贴成一去不回的历史，才停在「正在排队」两分钟。
+        //
+        // 2026-11-29 `.ag7` 真机：这里原来还套着一层 `if (!state.confirming)`，理由是
+        // "拍板那一趟收尾时会自己写这句，别写两遍"。它把另一半现场吞了 —— 派单那一跳要是
+        // **永远不返回**（网络挂着不动），`confirming` 一直为真，这条就被**整条丢掉**，
+        // 而丢掉之后没有任何补救路径：屏上从来没有过这条卡，也就没有任何东西可被改口。
+        // 键是 job 编号，重复写 = 改口而不是贴两条，那层"防重复"本来就是多余的防御 ——
+        // 于是这里**照写不误**，服务端建出了任务，界面上就该有一条以它为凭据的卡。
+        _upsertReceipt(
+          jobId != null && jobId.isNotEmpty
+              ? agentJobReceiptId(jobId)
+              : 'e${_entrySeq++}',
+          jobId != null && jobId.isNotEmpty
+              ? '已经开始做了：${count == null ? '正在排队' : '$count 条候选正在排队'}，好了我会放在这里等你听。'
+              : ((reply?.trim().isNotEmpty ?? false)
+                  ? agentHuman(reply!)
+                  : '这一步已经按你确认的办好了。'),
+        );
         // 服务端真建出了任务 = 从此有人负责把它盯到终态（见 `syncJobsOnce` 的成因）。
         if (jobId != null && jobId.isNotEmpty) _trackJob(jobId, count: count);
         // 票收成"已办成"并留下任务编号 —— 刻意**不带** clearTicket：
