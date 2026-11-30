@@ -5,6 +5,37 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+// ── 构建身份（2026-11-30 老板拍板：「小米13 上怎么有一堆 musicbox，搞不清楚哪个是哪个」）──
+// 一条线一个包名（永久固定，见 CONTRACTS.md「智能体线验证包」）；**版本靠屏幕上看得见，不靠包名**。
+// 所以 versionName 必须自带构建身份：`<git 短哈希>-<yyyyMMddHHmm>`（Asia/Shanghai）。
+// 取不到 git（没装 git / 不在仓库里 / 超时 / 任何异常）一律退回 `unknown-<时间戳>`，
+// **绝不允许**因为拿不到 git 而把构建弄失败 —— 这条是本节唯一的硬规矩。
+// 端侧「我的」页底部那一行读的就是它（运行期向 PackageManager 取，不写死，见 lib/features/me/build_number.dart）。
+def mbGitShort = { ->
+    try {
+        def proc = ['git', 'rev-parse', '--short', 'HEAD'].execute(null, rootProject.projectDir)
+        if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+            proc.destroy()
+            return null
+        }
+        def out = proc.text.trim()
+        return (proc.exitValue() == 0 && out ==~ /[0-9a-fA-F]{7,40}/) ? out : null
+    } catch (Throwable ignored) {
+        return null
+    }
+}()
+def mbBuildStamp = { ->
+    try {
+        def sdf = new java.text.SimpleDateFormat('yyyyMMddHHmm')
+        sdf.setTimeZone(java.util.TimeZone.getTimeZone('Asia/Shanghai'))
+        def s = sdf.format(new Date())
+        return (s ==~ /\d{12}/) ? s : 'unknown'
+    } catch (Throwable ignored) {
+        return 'unknown'
+    }
+}()
+def mbVersionName = "${mbGitShort ?: 'unknown'}-${mbBuildStamp}"
+
 android {
     namespace = "com.musicbox.musicbox"
     compileSdk = flutter.compileSdkVersion
@@ -71,16 +102,47 @@ android {
         debug {
             def keystorePropsFile = rootProject.file("key.properties")
             signingConfig = keystorePropsFile.exists() ? signingConfigs.release : signingConfigs.debug
+            // 构建身份进 versionName 见文件尾 androidComponents 块 ——
+            // versionName **不是** BuildType 的属性（放进 debug{} 会在 configuration 阶段抛
+            // "Could not set unknown property 'versionName' for BuildType$AgpDecorated"，
+            // 2026-11-30 就这么把 device-clean 的构建打挂过一次），只能在变体输出层 set。
+            // versionCode 保持 defaultConfig 的 flutter.versionCode，**不许降**、也不在这里自作主张改：
+            // 同 versionCode 的 `-r` 覆盖是允许的，而擅自抬高会让同机上的 release/别人的包被判定降级装不进去。
             // 并存逃生口（默认关闭，不设环境变量时包名一字不变，不影响任何人的装机与设备身份）：
             // 上面那条同签名纪律解决的是「同仓库 debug 覆盖 release」。剩下一类它解决不了 ——
             // 测试机上躺着**别人用另一把密钥**签的包（本次：小米13 上 11-28 02:17 那个 release，
             // 签名 9dc5cef8，run-as 还进不去），`-r` 必然 INSTALL_FAILED_UPDATE_INCOMPATIBLE，
             // 而 R4 禁止 uninstall（卸载会带走那台机上的游客身份）。这时只有一条不毁数据的路：
             // 换个包名并排放。用法 MB_APP_ID_SUFFIX=.mi13 flutter build apk --debug
+            //
+            // 2026-11-30 起：这条线**不再递增后缀**（.ag5/.ag7/.ag8 那种一次一个图标的做法已废）。
+            // 智能体线验证包永久固定 com.musicbox.musicbox.agent，默认后缀 .agent 由 scripts/agent_build.sh
+            // 提供（它把 MB_APP_ID_SUFFIX 缺省成 .agent）；裸 flutter build 仍可自带 MB_APP_ID_SUFFIX。
+            // 这里刻意**不**把缺省值写死成 .agent：不设环境变量时包名必须一字不变，
+            // 否则会把别的线（复刻线的 .dbg、正式包）静悄悄改名，变成互抢安装槽位的新混乱。
             if (System.getenv('MB_APP_ID_SUFFIX') != null && System.getenv('MB_APP_ID_SUFFIX') != '') {
                 applicationIdSuffix System.getenv('MB_APP_ID_SUFFIX')
             }
         }
+    }
+}
+
+// ── 构建身份注入到 debug 变体（见文件头 mbVersionName）──
+// 为什么写在变体层而不是 buildTypes.debug{}：versionName 不在 BuildType 上（放进 debug{} 直接
+// "Could not set unknown property 'versionName'" 把构建打挂在 configuration 阶段，2026-11-30 踩过）。
+// AGP 8 的变体 API 才是正解，且天然只影响 debug —— release 的 versionName 一字不动。
+// 整块包在 try/catch 里：构建身份是**锦上添花**，任何意外都不许把构建弄失败（退化成 pubspec 的 0.1.0，
+// 端侧那一行照样如实显示，不会谎报）。
+androidComponents {
+    try {
+        onVariants(selector().withBuildType("debug")) { variant ->
+            variant.outputs.each { output ->
+                output.versionName.set(mbVersionName)
+            }
+        }
+        logger.lifecycle("[musicbox] debug versionName = ${mbVersionName}")
+    } catch (Throwable ignored) {
+        logger.warn("[musicbox] 构建身份注入失败，versionName 回落 pubspec：${ignored.message}")
     }
 }
 

@@ -55,5 +55,36 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+        // 构建身份（2026-11-30）：「我的」页底部那一行要能回答「这台跑的是哪个构建」。
+        // 刻意在运行期向 PackageManager 取安装清单里的真值，而不是编译期把字符串写死进 Dart ——
+        // 写死的假数会跟 aapt dump badging 对不上，而这正是「六颗长得一样的图标」事故的根因。
+        // 任何异常都回错误让 Dart 侧退回 unknown，不许把页面崩掉。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "musicbox/build_info"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "get" -> {
+                    try {
+                        val pi = packageManager.getPackageInfo(packageName, 0)
+                        val code = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                            pi.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION") pi.versionCode.toLong()
+                        }
+                        result.success(
+                            mapOf(
+                                "versionName" to (pi.versionName ?: ""),
+                                "packageName" to packageName,
+                                "versionCode" to code
+                            )
+                        )
+                    } catch (t: Throwable) {
+                        result.error("build_info_unavailable", t.message, null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 }

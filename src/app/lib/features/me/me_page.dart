@@ -12,6 +12,7 @@ import '../assistant/assistant_models.dart';
 import '../assistant/assistant_state.dart';
 import '../assistant/assistant_surface.dart';
 import '../auth/bind_phone_page.dart';
+import 'build_number.dart';
 import 'speech_settings_page.dart';
 
 /// 我的：积分余额+每日额度 / 流水 / 服务器地址 / 清缓存 / 关于+隐私条款
@@ -334,6 +335,15 @@ class MePage extends ConsumerWidget {
                   ),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          // 构建号 + 包名（2026-11-30，长按可复制）：一行回答「这台跑的是哪个构建」。
+          // 只读取证格，不导航不改状态 —— 刻意与上面的「服务器地址」等格隔离，别在这里加交互。
+          const Card(
+            margin: EdgeInsets.zero,
+            child: Column(
+              children: [BuildNumberTile()],
             ),
           ),
           const SizedBox(height: 18),
