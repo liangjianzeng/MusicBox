@@ -26,12 +26,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api_client.dart';
 import 'agent_config.dart';
+import 'agent_web_search.dart';
 import 'engine/agent_events.dart' as eng;
 import 'engine/agent_memory.dart';
 import 'engine/agent_messages.dart';
 import 'engine/agent_offline_copy.dart'
     show agentToolIsServerBacked, kAgentSelfInflictedCodes;
+import 'engine/agent_registry.dart';
 import 'engine/agent_runner.dart' show AgentRunner;
+import 'engine/agent_tool.dart' show AgentTool;
 import 'engine/agent_transport.dart';
 import 'skills/remote_skill_source.dart';
 import 'tools/ask_tools.dart';
@@ -177,10 +180,31 @@ AgentSession buildCocreateSession(
   ApiClient api, {
   Future<void> Function(int qIdx, int? optionIdx)? onAnswer,
   AgentEngineConfig config = const AgentEngineConfig(),
+
+  /// 端侧联网检索（`knowledge.web_search`）的授权闸。
+  ///
+  /// 省略 = 从 [ApiClient] 现取（用户开关 `Prefs.agentWebSearchEnabled` ∧ 服务端运营位
+  /// `features.agentWebSearch`，判据唯一：`agentWebSearchAllowed`）。**两个缺省都是关**，
+  /// 所以"没配 = 不挂工具"，不是"没配 = 照挂"。要钉这条判词就从这里传
+  /// [AgentWebSearchAccess.denied]，或直接准备一份没写过这个偏好的 SharedPreferences。
+  AgentWebSearchAccess? webSearchAccess,
 }) {
   _installStreamTraceSink();
   final post = _httpPost(api);
   final get = _httpGet(api);
+
+  // ———— 端侧搜索的授权闸（2026-11-30，补那条缺失的把手）————
+  // 装配期算一次决定"挂不挂"，会话每回合开头再按同一判据重估一次（见 AgentWebSearchMount）：
+  // 会话是启动时装配一次的，而 `/v1/app/config` 可能后到、用户也可能刚在「我的」里拧过开关。
+  final webAccess = webSearchAccess ?? AgentWebSearchAccess.ofApi(api);
+  final webOn = webAccess.allowed;
+  // 检索：服务端唯一通道，App 不直连外部引擎（v5.5.4）。挂上去的这份是**带闸**的网关 ——
+  // 闸关着时连 `post` 都不会被调（不是"发出去再被服务端 404 打回"那种假开关）。
+  final webGateway =
+      gatedWebSearchGateway(post: post, allowed: () => webAccess.allowed);
+  final webTool = buildKnowledgeWebSearchTool(gateway: webGateway);
+  final webMount =
+      AgentWebSearchMount(tool: webTool, access: webAccess);
   // **sync: true** —— 引擎事件经这里转出去，而提问卡那条是会话自己 add 的（同步）。
   // 异步投递会让「提问卡」排在真正的工具事件前面：真机上抓到的
   // `TurnFinished` 早于 `ToolCallRequested`、同一条回复出现两遍，就是这么来的。
@@ -217,11 +241,14 @@ AgentSession buildCocreateSession(
       post: _withLlmErrorMapping(post),
       streamPost: _withLlmStreamErrorMapping(_httpStreamPost(api)),
     ),
-    config: config,
+    config: config.withWebSearch(webOn),
     // 技能：目录 + 正文都走服务端投递层（rank 150，改正文不必发版，§4.7 / v5.5.12）
     skillSource: RemoteSkillSource(get: get),
-    // 检索：服务端唯一通道，App 不直连外部引擎（v5.5.4）
-    webSearch: remoteWebSearchGateway(post: post),
+    // 检索：服务端唯一通道，App 不直连外部引擎（v5.5.4）。
+    // **按开关注入**（2026-11-30）：关着时连网关都不递进去，`buildAgentEngine` 那道
+    // `if (config.webSearchEnabled && webSearch != null)` 于是两道都不成立，还会把别人
+    // 预注册进来的那一份注销掉 —— 关着就是注册表层面不存在，schema 一个字节不进 prompt。
+    webSearch: webOn ? webGateway : null,
     // 偏好：只存"属于这个用户的口味"，且必须能删（v5.5.16）
     memoryStore: RemoteAgentMemory(
       get: _httpGet(api),
@@ -258,6 +285,8 @@ AgentSession buildCocreateSession(
     events: ctl.stream,
     onAnswer: onAnswer,
     tickets: tickets,
+    // 联网检索的挂载器：会话每回合开头按「用户开关 ∧ 服务端运营位」**现取重估**。
+    webSearch: webMount,
     // 交给界面把派出去的每一批盯到真终态（判据与文案全在 `ui/agent_view_model.dart`，
     // 这里只提供读数 —— 屏幕不许自己判 ok，也不许自己拼进度）。
     jobWatch: (jobId) async {
@@ -266,6 +295,38 @@ AgentSession buildCocreateSession(
     },
   );
   return bridge;
+}
+
+/// 会话侧的「联网检索」挂载器（2026-11-30，补那条缺失的把手）。
+///
+/// 为什么装配之外还要有一个它：会话是启动时装配一次的（`main.dart` override
+/// `agentSessionProvider`，那一行不归本文件改），而两个条件都是会变的 ——
+/// `/v1/app/config` 可能在装配之后才回来，用户也可能在「我的 → 端侧搜索」里刚把开关拧掉。
+/// 只按装配期快照挂，就会出现「屏幕上明明写着关，模型那边 schema 里还挂着这把能力」——
+/// 那比压根没有开关更糟（老板要的正是"用户能控制"，不是"有个看着像开关的东西"）。
+///
+/// 于是每回合开头现取现挂一次，与装配期那次是**同一个判据**（`agentWebSearchAllowed`），
+/// 不各写一份规则；网关那一层还有第二道闸（`gatedWebSearchGateway`）兜住"快照还挂着、
+/// 但此刻闸已关"这种窗口：那时它一个字节都不发出去，并照实回"这次没有真的去搜"。
+class AgentWebSearchMount {
+  const AgentWebSearchMount({required this.tool, required this.access});
+
+  /// 装配期就构造好的那一份工具（闸在它的网关里，不另造一份没有闸的）。
+  final AgentTool tool;
+
+  /// 授权闸（活读，不缓存结果）。
+  final AgentWebSearchAccess access;
+
+  /// 按**此刻**的开关把工具挂上/摘掉。幂等：状态没变就什么都不做。
+  ///
+  /// [capped] = 封顶形态（板块小助手）。它的契约是"不联网"，闸即使在也绝不为它挂上，
+  /// 否则一条契约（v5.8.3 单轮 0 题那套）会被用户的一个开关悄悄放宽。
+  void sync(AgentToolRegistry registry, {required bool capped}) {
+    final want = !capped && access.allowed;
+    final present = registry.lookup(kWebSearchToolName) != null;
+    if (want && !present) registry.replace(tool);
+    if (!want && present) registry.unregister(kWebSearchToolName);
+  }
 }
 
 /// `/v1/works` 的返回里只挑给模型看的几项（刻意**不带**任何账本字段）。
@@ -333,14 +394,20 @@ class AgentBridgeSession
     this.onAnswer,
     this.tickets,
     this.jobWatch,
+    this.webSearch,
   }) {
     // 订阅只开一次：重复订阅会让同一步在界面上出现两遍（重复出卡那一类 bug 的根）。
     _sub = events.listen(_forward);
     _attachAskTool();
+    // 构造时先按**此刻**的开关对齐一次（装配期那次是几毫秒前的读数，用户可能刚好在拧开关）。
+    _syncWebSearchTool();
   }
 
   final AgentEngine engine;
   final Future<void> Function(int qIdx, int? optionIdx)? onAnswer;
+
+  /// 联网检索挂载器（null = 这个会话根本不提供这把能力，永远不挂）。
+  final AgentWebSearchMount? webSearch;
 
   /// 出票通道。null = 这个会话**没有**开工的能力（灰度未接线，或测试里只看对话）。
   /// 缺它时工具如实回「没有交上去」，界面上也不会出现一颗点了没反应的票面按钮。
@@ -428,6 +495,13 @@ class AgentBridgeSession
   void _attachAskTool() {
     if (engine.config.isCapped) return;
     engine.registry.replace(buildAskUserTool(onAsk: _onAsk));
+  }
+
+  /// 每回合开头把「联网检索」这一项对齐到**此刻**的开关（判据与装配期同一个，见
+  /// [AgentWebSearchMount]）。关着时在注册表里就不存在 —— 模型这一轮拿到的能力清单里
+  /// 根本没有它，于是既不会调它，也不会出现"调了才发现没开"。
+  void _syncWebSearchTool() {
+    webSearch?.sync(engine.registry, capped: engine.config.isCapped);
   }
 
   /// 引擎问的题 → 界面的可点选题卡。
@@ -583,6 +657,10 @@ class AgentBridgeSession
     // 用户亲口的第一句话留着兜底：草稿没带灵感描述时用它替模型复述（服务端据此建任务单）。
     _firstUserText ??= t;
     _turnFinishedEmitted = false;
+    // **出网之前**先把联网检索这一项按开关对齐（用户开关 ∧ 服务端运营位，现取）。
+    // 放在这一行而不是别处：这是本轮模型第一次看见能力清单的地方，清单必须与屏幕上
+    // 那颗开关此刻的位置一致 —— 差一回合就是"关了还查"，那一回合的锅没人担得起。
+    _syncWebSearchTool();
     // 连通性证据**逐轮重估**：上一轮连上过不能替这一轮背书，否则断网之后旧绿卡会一直绿着。
     _remoteReached = false;
     _lastToolCallId = null;

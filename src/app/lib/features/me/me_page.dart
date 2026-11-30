@@ -12,6 +12,7 @@ import '../assistant/assistant_models.dart';
 import '../assistant/assistant_state.dart';
 import '../assistant/assistant_surface.dart';
 import '../auth/bind_phone_page.dart';
+import 'agent_web_search_settings.dart';
 import 'build_number.dart';
 import 'speech_settings_page.dart';
 
@@ -337,6 +338,11 @@ class MePage extends ConsumerWidget {
               ],
             ),
           ),
+          const SizedBox(height: 12),
+          // 端侧搜索（2026-11-30）：智能体那条"把关键词发给服务器、由服务器去外部检索"的
+          // 通道，用户必须在端上说了算。**独立一格**，不塞进下面的构建号格（那是纯只读取证格），
+          // 也不动上面那格「服务器地址」。判据与装配处同一个，见 features/agent/agent_web_search.dart。
+          const AgentWebSearchSettingsCard(),
           const SizedBox(height: 12),
           // 构建号 + 包名（2026-11-30，长按可复制）：一行回答「这台跑的是哪个构建」。
           // 只读取证格，不导航不改状态 —— 刻意与上面的「服务器地址」等格隔离，别在这里加交互。

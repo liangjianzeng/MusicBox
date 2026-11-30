@@ -50,6 +50,7 @@ class Prefs {
   static const _kTier = 'create_tier';
   static const _kMusicModel = 'create_music_model';
   static const _kDeviceKey = 'identity_device_key';
+  static const _kAgentWebSearch = 'agent_web_search_enabled';
 
   AppConfig loadConfig() =>
       AppConfig(baseUrl: _sp.getString(_kBaseUrl) ?? AppConfig.defaultBaseUrl);
@@ -120,4 +121,17 @@ class Prefs {
       await _sp.setString(_kMusicModel, v);
     }
   }
+
+  /// 端侧联网检索（智能体的 `knowledge.web_search` 那条通道）的**用户开关**。
+  ///
+  /// **缺省关**：本机没有这条偏好记录时读到 `false`。它是"让 App 把查询词发给服务器、
+  /// 由服务器去外部检索"的能力，出网能力一律 fail-closed —— 与服务端运营位
+  /// `agentWebSearch`（core/appconfig.js 种子 `on=0, gray=0`）同一个方向。
+  /// 「服务端没说开」与「运营位关着」是两件事，但都往"不挂工具"收：两个条件取与，
+  /// 判据只有一处（`features/agent/agent_web_search.dart` 的 agentWebSearchAllowed）。
+  bool get agentWebSearchEnabled => _sp.getBool(_kAgentWebSearch) ?? false;
+
+  /// 写用户开关。刻意只在「我的 → 端侧搜索」那一格被调（不自动打开、不被别的流程代填）。
+  Future<void> setAgentWebSearchEnabled(bool v) =>
+      _sp.setBool(_kAgentWebSearch, v);
 }

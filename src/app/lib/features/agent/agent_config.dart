@@ -72,7 +72,12 @@ class AgentEngineConfig {
     this.toolResultMaxChars = 8192,
     this.keepRecentMessages = 10,
     this.skillsEnabled = true,
-    this.webSearchEnabled = true,
+    // **缺省关**（2026-11-30）。以前这里是 `true`，而生产装配处从没显式传过它 ——
+    // 结果服务端说"关"、端上照样把 `knowledge.web_search` 挂进 schema，直到真调才吃 404，
+    // 是一个没人能拧的假开关（老板原话「我的里根本没有，用户怎么控制端侧搜索」）。
+    // 出网能力必须由调用方**显式**授权：伴创那条路传
+    // `agentWebSearchAllowed(userOn: …, serverOn: …)`（`agent_web_search.dart`，两个条件取与）。
+    this.webSearchEnabled = false,
     this.proposalsEnabled = true,
     this.memoryEnabled = true,
     this.thinkingEnabled = false,
@@ -167,7 +172,43 @@ class AgentEngineConfig {
   /// 步数硬上限 = 正常步数 + 收敛轮追加的步数。
   int get hardStepCap => maxStepsPerTurn + maxWrapups * wrapupSteps;
 
+  /// 换掉「联网检索」这一项的副本，其余各项原样。
+  ///
+  /// 装配处落"用户开关 ∧ 服务端运营位"这个决定必须走它，而不是让调用方自己重列二十几个
+  /// 字段：重列一次就会在下次加字段时漏掉一个，而那种漏法 analyze 一行都不报（当年
+  /// `webSearchEnabled` 从没被装配处显式传过、于是恒吃构造缺省，就是这么变成假开关的）。
+  AgentEngineConfig withWebSearch(bool enabled) => AgentEngineConfig(
+        maxStepsPerTurn: maxStepsPerTurn,
+        maxWrapups: maxWrapups,
+        wrapupSteps: wrapupSteps,
+        maxTokensPerStep: maxTokensPerStep,
+        maxTokensPerTurn: maxTokensPerTurn,
+        maxCostPerTurn: maxCostPerTurn,
+        maxToolCallsPerTurn: maxToolCallsPerTurn,
+        maxToolCallsPerToolPerTurn: maxToolCallsPerToolPerTurn,
+        consecutiveFailureLimit: consecutiveFailureLimit,
+        maxArgumentRetries: maxArgumentRetries,
+        maxParallelTools: maxParallelTools,
+        toolTimeout: toolTimeout,
+        contextTokenBudget: contextTokenBudget,
+        toolResultMaxChars: toolResultMaxChars,
+        keepRecentMessages: keepRecentMessages,
+        skillsEnabled: skillsEnabled,
+        webSearchEnabled: enabled,
+        proposalsEnabled: proposalsEnabled,
+        memoryEnabled: memoryEnabled,
+        thinkingEnabled: thinkingEnabled,
+        streamingEnabled: streamingEnabled,
+        costModel: costModel,
+        systemNotes: systemNotes,
+      );
+
   /// 封顶判据（可测）：单轮 + 无收敛续跑 + 无技能 + 无建议票 + 不联网。
+  ///
+  /// ⚠️ 这里"不联网"只是封顶形态的**其中一条**判据，别拿它当"用户关掉了检索"的读数：
+  /// 伴创档即使把 `webSearchEnabled` 关掉，`maxStepsPerTurn` 仍是 8，`isCapped` 恒为 false，
+  /// 不会因此被摘掉建议票或放行提问工具（那条误伤已由判词钉住，见
+  /// `test/agent_web_search_toggle_test.dart`）。
   bool get isCapped =>
       maxStepsPerTurn <= 1 &&
       maxWrapups == 0 &&
@@ -392,6 +433,11 @@ AgentEngine buildAgentEngine({
   if (intentRead != null) tools.replace(buildIntentReadTool(read: intentRead));
   if (config.webSearchEnabled && webSearch != null) {
     tools.replace(buildKnowledgeWebSearchTool(gateway: webSearch));
+  } else {
+    // 关着 = **在注册表里不存在**，不是"挂着但调了会报错"，也不是"挂着靠 prompt 叮嘱它别调"
+    // （方案 §5.2 最后一条 / §3.5「靠限制能力，不靠承诺」）。显式注销一次，是为了挡住
+    // `registry` 这个参数：它是外人可以预注册好传进来的，光靠"这里不注册"堵不住"别人带进来"。
+    tools.unregister(kWebSearchToolName);
   }
   if (config.skillsEnabled) {
     tools.replace(buildLoadSkillTool(skills: skills, ledger: ledger));

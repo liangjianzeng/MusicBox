@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models.dart';
+import '../agent/agent_web_search.dart';
 import '../agent/tools/knowledge_web_search_tool.dart';
 import '../../core/state.dart';
 import '../../shared/widgets/primary_button.dart';
@@ -16,6 +17,45 @@ import 'progress_page.dart';
 /// 「我的 → 复刻偏好 → 用这个风格再写一首」的预置位：偏好页把谱塞进来，
 /// 本档 initState 时直接进谱面阶段（跳过来源选择），不让用户重走一遍。
 final replicaPresetProvider = StateProvider<ReplicaProfile?>((ref) => null);
+
+/// 「联网搜索，分析风格」那颗钮旁边的**唯一**一句只读说明（2026-11-30 补的同意闸文案）。
+///
+/// 要回答的是老板那句「用户怎么控制端侧搜索」：这条通道把用户填的歌名发给我们的服务器、
+/// 由服务器去外部检索，所以屏幕上必须有一句话说清**谁在决定发不发**。三条纪律：
+///  ① 只读、不弹、不常驻横幅 —— 说清事实就够，不拿弹窗逼用户点"同意"（那叫签字不叫控制）；
+///  ② **零钱字、零"次数/额度"暗示** —— 这个产品里一个字都不提钱（v5.9.8 同口径）；
+///  ③ 「App 从不直连外部引擎」必须写在这里：这是架构红线（见本档纪律④），也是用户
+///     愿意打开它的真正理由 —— 他交给我们的只有一个检索词，不是他的浏览记录。
+const String kReplicaWebSearchDisclosure =
+    '联网搜歌名由你决定：打开「我的 → $kAgentWebSearchSwitchTitle」之后，'
+    '你填的歌名才会发到我们的服务器，由服务器去检索公开资料 —— App 从不直连任何外部搜索引擎。';
+
+/// 用户自己关着时给的那句去处（必须指得回那颗开关，别让他在设置里翻）。
+/// 引的是 agent 侧那一份 `kAgentWebSearchSwitchTitle`（「我的」那一格也只是转发它）——
+/// 两件事不能两个名字，所以复刻侧不许自带字符串。
+const String kReplicaWebSearchUserOff =
+    '现在没开：到「我的 → $kAgentWebSearchSwitchTitle」里打开，这颗按钮才点得动。';
+
+/// 服务端运营位（`agentWebSearch`）关着时给的那句实话。
+///
+/// 为什么优先于上面那句：服务端关着时，用户去把自己的开关拧开也什么都不会发生 ——
+/// 那时候还叫他"去打开才点得动"就是哄他白跑一趟（比灰掉的按钮更让人以为是自己操作错了）。
+const String kReplicaWebSearchServerOff =
+    '服务器这边暂时没开放联网检索，这颗按钮点不动 —— 跟你填的歌名没关系。';
+
+/// 卡片/回车这两条旁路被闸下来时落在错误位的那一句（不复述上面那块的原话，但必须保住
+/// 同一条口径：**根本没搜** —— 绝不能说成"搜了没结果"，那是端侧工具的三条红线之一）。
+///
+/// 措辞纪律两条：① 不许带 markdown 星号 —— 这是要原样画到屏幕上的字，不是给模型看的；
+/// ② 不许出现钱那一族的字，也不许用"次"去暗示配额（判词 ⑤b 逐字扫这一屏）。
+const String kReplicaWebSearchTapUserOff =
+    '没打开$kAgentWebSearchSwitchTitle，根本没搜 —— 去哪儿打开写在上面那一格里。';
+const String kReplicaWebSearchTapServerOff =
+    '服务器还没开放联网检索，根本没搜 —— 不是你的歌名有问题。';
+
+/// 上面那一块的门面 key：判词按它定位（`test/replica_websearch_consent_test.dart` ⑤ 逐字扫钱字），
+/// 不靠文案字面去找控件 —— 文案会改，控件定位不该跟着改。
+const Key kReplicaWebSearchNoteKey = Key('replica-web-search-note');
 
 /// 复刻档（tier=4，契约 v5.7）：来源 → 分析 → 复刻谱卡 → 自由反馈 → 意图卡收敛 → 出歌。
 ///
@@ -54,10 +94,16 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   String? _lastTitle;
 
   // —— 端侧搜索网关（2026-11-29 移植自智能体 `knowledge.web_search` 端侧工具）——
-  // 与伴创**同一份服务端唯一实现**（core/websearch.js v5.5.4-6，agent/tools 里的
-  // remoteWebSearchGateway 同款接线）：只发检索词、不带任何标识；命中结果作为
-  // **不可信外部摘要**原样展示给用户，归纳仍由服务端 analyze 完成（同词 5min 缓存命中）。
-  late final WebSearchGateway _webSearch = remoteWebSearchGateway(
+  // 与智能体**同一份服务端唯一实现**（core/websearch.js v5.5.4-6）：只发检索词、不带任何标识；
+  // 命中结果作为**不可信外部摘要**原样展示给用户，归纳仍由服务端 analyze 完成（同词 5min 缓存命中）。
+  //
+  // 2026-11-30：这里挂的是 `gatedWebSearchGateway` 而不是裸的 `remoteWebSearchGateway` ——
+  // 后者不看开关，谁拿到谁就能出网（它自己的文档注释里就写着这条 ⚠）。闸门的判据**不是**本档
+  // 自己写的，是 `features/agent/agent_web_search.dart` 里那一个（用户开关 ∧ 服务端运营位），
+  // 与智能体那侧、与「我的」页那颗开关完全同一个：关着 ⇒ 连 post 都不调，`/v1/agent/tools/web_search`
+  // 一个字节都不出去，回来的 `ok=false` 走本档既有的「没搜成」那条实话分支（绝不演成"没结果"）。
+  late final WebSearchGateway _webSearch = gatedWebSearchGateway(
+    allowed: () => ref.read(agentWebSearchAllowedProvider),
     post: (path, body) async {
       final api = ref.read(apiClientProvider);
       return Map<String, dynamic>.from(
@@ -193,11 +239,33 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     });
   }
 
-  // —— 来源③：联网搜歌名 —— 端侧检索（与伴创同一通道，命中**原样可见**）→ 服务端归纳 ——
+  // —— 来源③：联网搜歌名 —— 端侧检索（与智能体同一通道，命中**原样可见**）→ 服务端归纳 ——
+  //
+  // **出网同意闸**（2026-11-30）：这条通道与智能体 `knowledge.web_search` 是同一把出网口，
+  // 判据也必须是同一个 —— 唯一真源在 `features/agent/agent_web_search.dart`
+  // （用户开关 ∧ 服务端运营位 `agentWebSearch`，两边缺省都是关）。本档**不自己判**：
+  // 这里读一次、build 里读一次，读的都是那个 provider，所以不会出现"屏幕上写着关、
+  // 请求照样发出去"那种比没有开关更糟的假开关。
+  // 闸门的形状是「一个请求都不发」，不是「发了再解释为什么失败」：拿服务端 404 当"搜过了"、
+  // 或把 ok=false（没源）演成"没结果"，都是这条线上不能退回去的两条老路。
   Future<void> _analyzeWeb() async {
     // 三条触发路径（卡片、键盘回车、显式按钮）都汇到这里，忙态只在这一处判 ——
     // 以前只有卡片压了 enabled，连按回车会并发第二次 analyze，直接吃服务端 6 次/60s 限速
     if (_busy) return;
+    // 同意闸在**取词之前**：闸门关着时这一条连"读用户填了什么"都不该发生。
+    if (!ref.read(agentWebSearchAllowedProvider)) {
+      if (!mounted) return;
+      // 主按钮已经置灰，走到这里只能是卡片或回车这两条旁路 —— 旁路不许"点了没反应"
+      // （这条线上被真机抱怨过两次的那个形状），所以落一句实话，而且说的是**没搜**。
+      setState(() {
+        _error = ref.read(agentWebSearchServerFlagProvider)
+            ? kReplicaWebSearchTapUserOff
+            : kReplicaWebSearchTapServerOff;
+        _busy = false;
+        _searchOutcome = null; // 上一轮的命中不许留在屏上冒充这次的搜索结果
+      });
+      return;
+    }
     final q = _queryCtrl.text.trim();
     if (q.isEmpty) {
       setState(() => _error = '先填一个歌名或一句描述');
@@ -434,6 +502,12 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
       _applyPreset(next);
     });
     final kbOpen = widget.keyboardOpen ?? MediaQuery.viewInsetsOf(context).bottom > 0;
+    // 出网同意闸：与智能体那侧**同一个 provider、同一个键**（`agent_web_search.dart`）。
+    // 必须 watch 而不是 initState 读一次 —— 用户可能在「我的」里刚把它拧开/拧掉，
+    // 而 root_shell 用 IndexedStack 常驻创建页，本 Widget 早已 mounted：
+    // 快照会让屏幕停在旧值上，那正是"假开关"的形状。
+    final webSearchAllowed = ref.watch(agentWebSearchAllowedProvider);
+    final webSearchServerOn = ref.watch(agentWebSearchServerFlagProvider);
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 4, 0, 12),
       child: switch (_phase) {
@@ -478,6 +552,8 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
             error: _error,
             searchOutcome: _searchOutcome,
             keyboardOpen: kbOpen,
+            webSearchAllowed: webSearchAllowed,
+            webSearchServerOn: webSearchServerOn,
             onPickLibrary: _pickFromLibrary,
             onUpload: _analyzeUpload,
             onSearch: _analyzeWeb,
@@ -496,6 +572,8 @@ class _SourceView extends StatelessWidget {
     required this.error,
     required this.searchOutcome,
     required this.keyboardOpen,
+    required this.webSearchAllowed,
+    required this.webSearchServerOn,
     required this.onPickLibrary,
     required this.onUpload,
     required this.onSearch,
@@ -507,6 +585,13 @@ class _SourceView extends StatelessWidget {
   final String? error;
   final WebSearchOutcome? searchOutcome;
   final bool keyboardOpen;
+
+  /// 此刻许不许联网检索（用户开关 ∧ 服务端运营位）。判据归 `agent_web_search.dart`，
+  /// 本视图只负责把它画出来：关 = 那颗钮置灰 + 一句实话，**不是**把钮藏掉。
+  final bool webSearchAllowed;
+
+  /// 服务端运营位单独给出来只为了**选措辞**（不参与判不许发这件事 —— 那只有上面一个布尔）。
+  final bool webSearchServerOn;
   final VoidCallback onPickLibrary;
   final VoidCallback onUpload;
   final VoidCallback onSearch;
@@ -569,6 +654,48 @@ class _SourceView extends StatelessWidget {
                 decoration: creationFieldDecoration(
                     hint: '歌名或一句话描述，例如：90 年代的 city pop'),
                 onSubmitted: (_) => onSearch(),
+              ),
+              const SizedBox(height: 12),
+              // —— 出网同意闸的**只读说明**（就在那颗钮上面，2026-11-30）——
+              // 关着的时候多给一句"为什么点不动 / 去哪儿打开"；开着的时候这句留着的意义是：
+              // 用户随时看得见自己同意过什么 —— 同意不是签一次字，是看得见自己在控制什么。
+              // 三条纪律：只读、不弹（不拿弹窗逼人点"同意"）、零钱字零"次数/额度"暗示。
+              Container(
+                // 判词靠 key 定位这一块（不靠文案字面去找控件；与「我的」那一格同一纪律）
+                key: kReplicaWebSearchNoteKey,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: CreationPalette.field,
+                  borderRadius: BorderRadius.circular(12),
+                  border: webSearchAllowed
+                      ? null
+                      : Border.all(
+                          color: CreationPalette.amber.withValues(alpha: .35)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      kReplicaWebSearchDisclosure,
+                      style: TextStyle(
+                          color: CreationPalette.faint,
+                          fontSize: 11.5,
+                          height: 1.6),
+                    ),
+                    if (!webSearchAllowed) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        webSearchServerOn
+                            ? kReplicaWebSearchUserOff
+                            : kReplicaWebSearchServerOff,
+                        style: const TextStyle(
+                            color: CreationPalette.muted,
+                            fontSize: 12,
+                            height: 1.5),
+                      ),
+                    ],
+                  ],
+                ),
               ),
               const SizedBox(height: 12),
               // —— 联网检索命中（端侧 `knowledge.web_search` 同一通道，原样展示）——
@@ -654,14 +781,26 @@ class _SourceView extends StatelessWidget {
         // 主操作钉底（CreationDock 与另三档同一控件）：键盘弹起时它贴在键盘上方，
         // 输入完"找不到按钮"这一条真机抱怨到此为止
         CreationDock(
-          child: PrimaryButton(
-            text: searchOutcome == null ? '联网搜索，分析风格' : '换个说法，重新搜',
-            big: false,
-            icon: Icons.travel_explore_rounded,
-            // 首轮搜索也得转起来：以前 loading 被 `&& searchOutcome != null` 掐掉，
-            // 第一次搜的 60 秒里界面纹丝不动，看着就像按了没反应
-            loading: busy,
-            onPressed: busy ? null : onSearch,
+          // 闸门关着 = 置灰（**不藏**：藏掉等于让用户以为这功能没了，也保不住 :323 那条
+          // 已钉的字面串）。灰 + 上面那句实话，才是"用户能控制"的样子；
+          // 按下去拿一个服务端 404 回来当"搜过了"，是这条线最不能退回去的形状。
+          child: Semantics(
+            button: true,
+            enabled: webSearchAllowed,
+            hint: webSearchAllowed
+                ? null
+                : (webSearchServerOn
+                    ? '未打开$kAgentWebSearchSwitchTitle，这颗按钮暂时点不动'
+                    : '服务器未开放联网检索，这颗按钮暂时点不动'),
+            child: PrimaryButton(
+              text: searchOutcome == null ? '联网搜索，分析风格' : '换个说法，重新搜',
+              big: false,
+              icon: Icons.travel_explore_rounded,
+              // 首轮搜索也得转起来：以前 loading 被 `&& searchOutcome != null` 掐掉，
+              // 第一次搜的 60 秒里界面纹丝不动，看着就像按了没反应
+              loading: busy,
+              onPressed: (busy || !webSearchAllowed) ? null : onSearch,
+            ),
           ),
         ),
       ],

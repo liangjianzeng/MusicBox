@@ -624,8 +624,12 @@ void main() {
     });
 
     test('伴创档：检索与技能都在，且联网工具显式不可并发', () {
+      // 2026-11-30：联网检索的构造缺省翻成**关**（出网能力不许靠缺省拿到），
+      // 所以这条"全功能形态"的用例必须显式授权 —— 少写这一行就该看不到工具，
+      // 那正是当初那个"没人接、恒吃缺省 true"的假开关的反面。
       final engine = buildAgentEngine(
         transport: _ScriptedTransport([_textReply('好')]),
+        config: const AgentEngineConfig(webSearchEnabled: true),
         webSearch: (_) async => const WebSearchOutcome(ok: false, reason: '没有检索源'),
         librarySearch: (_, __) async => const [],
       );

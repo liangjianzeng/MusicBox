@@ -57,12 +57,14 @@ export '../tools/knowledge_web_search_tool.dart'
         kWebSearchToolName,
         kWebSearchPath,
         kWebSearchDomains,
+        kWebSearchBlockedReason,
         WebSearchOutcome,
         WebSearchHit,
         WebSearchQuery,
         WebSearchGateway,
         WebSearchToolOptions,
         remoteWebSearchGateway,
+        gatedWebSearchGateway,
         buildKnowledgeWebSearchTool,
         isAllowedSearchUrl;
 export '../tools/ask_tools.dart'

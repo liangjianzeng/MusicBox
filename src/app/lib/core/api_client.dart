@@ -261,8 +261,24 @@ class ApiClient {
   }
 
   /// 远程配置（定价/默认走向/可选模型/版本策略/公告；无鉴权）
-  Future<Map> appConfig() async =>
-      await _do(() => _dio.get('/v1/app/config')) as Map;
+  ///
+  /// 顺手把**最后一次成功拿到的那份**留在 [_lastAppConfig] 上（`lastAppConfig` 读出）：
+  /// 装配层（`features/agent/agent_bootstrap.dart` 建会话时）只拿得到 `ApiClient` 这一个对象，
+  /// 没有 Riverpod 的 `Ref`，于是读不到 `remoteConfigProvider` 里的运营位。以前那条路上
+  /// 根本没有读数，端侧就"没人知道服务端说开关是关的"——智能体的联网检索于是恒按构造缺省挂载。
+  /// 这里只是**留一份原样读数**（不解释、不缓存判据、不参与签名），判据仍归 `RemoteConfig`
+  /// 与 `features/agent/agent_web_search.dart`，避免出现第二个真源。
+  Future<Map> appConfig() async {
+    final m = await _do(() => _dio.get('/v1/app/config')) as Map;
+    _lastAppConfig = m;
+    return m;
+  }
+
+  Map? _lastAppConfig;
+
+  /// 最近一次成功拿到的 `/v1/app/config` 响应体；**从没成功过 = null**（读的人必须按"关"处理，
+  /// 不许把 null 折算成"开着"，也不许折算成"服务端说关"——两者都是"没有依据"）。
+  Map? get lastAppConfig => _lastAppConfig;
 
   Future<Job> job(String id) async =>
       Job.fromMap(await _do(() => _dio.get('/v1/jobs/$id')) as Map);

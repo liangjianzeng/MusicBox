@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:musicbox/core/api_client.dart';
+import 'package:musicbox/core/config.dart';
 import 'package:musicbox/core/models.dart';
 import 'package:musicbox/core/state.dart';
 import 'package:musicbox/features/creation/tier_config.dart';
@@ -36,7 +38,15 @@ class _SilentApi implements ApiClient {
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();
 }
 
+/// 本机偏好的**空表**实例：没有任何偏好记录 —— 端侧搜索的缺省（关）就来自这里。
+/// `prefsProvider` 在生产里由 main.dart 注入，测试容器不接就等于少一根线（build 里直接炸）。
+late Prefs _prefs;
+
 void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues(const <String, Object>{});
+    _prefs = Prefs(await SharedPreferences.getInstance());
+  });
   test('tier 列表数据驱动：复刻随 replicaMode 出没，tier 身份不变', () {
     final off = CreationTiers.visible(cocreateEnabled: false);
     expect(off.any((e) => e.tier == CreationTiers.tierReplica), isFalse,
@@ -77,6 +87,10 @@ void main() {
       ProviderScope(
         overrides: [
           apiClientProvider.overrideWithValue(_SilentApi()),
+          // 端侧搜索同意闸（2026-11-30）要读本机偏好：这条依赖一进来，测试容器就必须把
+          // prefs 接上 —— 否则 provider 在 build 里直接炸，那是缺线，不是被测行为。
+          // 给**空表**：无偏好记录 = 关（缺省关正是本档要的缺省）。
+          prefsProvider.overrideWithValue(_prefs),
           replicaPresetProvider.overrideWith((ref) => _profile(degraded: true)),
         ],
         child: const MaterialApp(
@@ -114,6 +128,10 @@ void main() {
       ProviderScope(
         overrides: [
           apiClientProvider.overrideWithValue(_SilentApi()),
+          // 端侧搜索同意闸（2026-11-30）要读本机偏好：这条依赖一进来，测试容器就必须把
+          // prefs 接上 —— 否则 provider 在 build 里直接炸，那是缺线，不是被测行为。
+          // 给**空表**：无偏好记录 = 关（缺省关正是本档要的缺省）。
+          prefsProvider.overrideWithValue(_prefs),
           replicaPresetProvider.overrideWith((ref) => _profile(bpm: null)),
         ],
         child: const MaterialApp(
@@ -135,6 +153,10 @@ void main() {
       ProviderScope(
         overrides: [
           apiClientProvider.overrideWithValue(_SilentApi()),
+          // 端侧搜索同意闸（2026-11-30）要读本机偏好：这条依赖一进来，测试容器就必须把
+          // prefs 接上 —— 否则 provider 在 build 里直接炸，那是缺线，不是被测行为。
+          // 给**空表**：无偏好记录 = 关（缺省关正是本档要的缺省）。
+          prefsProvider.overrideWithValue(_prefs),
         ],
         child: const MaterialApp(
           home: Scaffold(body: ShellReplica()),

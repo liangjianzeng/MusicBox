@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart' hide Intent; // Intent 与 models 里的意图卡同名，让给业务模型
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:musicbox/core/api_client.dart';
+import 'package:musicbox/core/config.dart';
 import 'package:musicbox/core/models.dart';
 import 'package:musicbox/core/state.dart';
 import 'package:musicbox/core/ws_client.dart';
@@ -107,8 +109,14 @@ ReplicaProfile _profile({String id = 'rp_1', String title = '我的参考曲'}) 
       createdAt: 0,
     );
 
+/// 本机偏好**空表**：复刻档的出网同意闸读本机偏好（2026-11-30），没有这条线，
+/// provider 在 build 里就炸 —— 生产由 main.dart 注入，测试容器必须自己接上。
+/// 空表 = 没有任何偏好记录 = 端侧搜索缺省关，正是被测的缺省。
+late Prefs _prefs;
+
 List<Override> _ovrs(_FakeApi? api) => [
       apiClientProvider.overrideWithValue(api ?? _FakeApi()),
+      prefsProvider.overrideWithValue(_prefs),
       // 收敛面板 initState 会订阅 WSS；真 WsClient 要 configProvider（测试容器里没有，
       // 它自己就 UnimplementedError 了）—— 给一条不连线的假通道，面板只管收事件
       wsClientProvider.overrideWithValue(
@@ -146,6 +154,10 @@ Future<void> _settle(WidgetTester tester, {int frames = 12}) async {
 }
 
 void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues(const <String, Object>{});
+    _prefs = Prefs(await SharedPreferences.getInstance());
+  });
   // ————————————————— 歌词：AI 填词这条跳线要看得见、给得出选择 —————————————————
 
   testWidgets('谱卡有歌词框，且说清「不填由 AI 按这份画像写词」', (tester) async {

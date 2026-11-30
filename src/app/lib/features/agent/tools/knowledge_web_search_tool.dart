@@ -115,6 +115,10 @@ typedef WebSearchGateway = Future<WebSearchOutcome> Function(WebSearchQuery quer
 /// 走服务端唯一通道的检索出口：`POST /v1/agent/tools/web_search`。
 ///
 /// 只发检索词 —— **不带** user_id / 设备标识 / 会话 id（方案 §5.4，审计在服务端只记 hash）。
+/// 除此之外这条路上唯一带身份的东西是 `ApiClient` 那条 `Authorization: Bearer <token>`
+/// 请求头（沿用 App 既有鉴权，不给这条通道另立一套）。
+///
+/// ⚠️ 线上**不要**直接用这一个，要用 [gatedWebSearchGateway]：这一个不看开关，谁拿到谁就能出网。
 WebSearchGateway remoteWebSearchGateway({
   required AgentHttpPost post,
   String path = kWebSearchPath,
@@ -123,6 +127,42 @@ WebSearchGateway remoteWebSearchGateway({
   return (q) async {
     final body = await post(path, {'query': q.keyword}).timeout(timeout);
     return WebSearchOutcome.fromJson(Map<String, dynamic>.from(body));
+  };
+}
+
+/// 闸关着时回给用户/模型的那句原因（会被工具拼进「这次**没有真的去搜**：…」那句实话里）。
+/// 一个字都不提别的，只说这一件事没开 —— 不许在这里演成"搜过了"。
+const String kWebSearchBlockedReason = '端侧的联网检索开关没有打开';
+
+/// 带**授权闸**的检索出口（线上唯一该挂到工具上的那一个）。
+///
+/// 闸关着时**一个字节都不发出去**：不调 [post]、不打 [kWebSearchPath]，直接回
+/// `ok=false` 这个事实。工具侧那条**既有**的诚实分支于是照实说「这次**没有真的去搜**：<原因>」，
+/// 并要模型如实转告「这次没搜到外部资料」—— 见本文件 ① 分支与
+/// `test/agent_engine_test.dart` 里那条「ok=false 是「没搜」」的判词。
+///
+/// 为什么光靠"注册表里不挂这个工具"（`agent_config.dart` 那道 `if (config.webSearchEnabled …)`）
+/// 还不够：会话是启动时装配一次的，装配**之后**用户才在「我的」里把开关拧掉、或服务端把
+/// 运营位收了，注册表里那份可能还是装配期的快照。于是分两道闸、各管各的：
+///  · 挂载那道管"模型看不看得见这把能力"（关着时 schema 一个字节都不进 prompt）；
+///  · 这一层管"有没有真的出网"（万一还挂着，也发不出去，而且说的是实话）。
+/// 两道闸都由同一个判据 `agentWebSearchAllowed`（`features/agent/agent_web_search.dart`）算，
+/// 不各写一份规则。
+WebSearchGateway gatedWebSearchGateway({
+  required AgentHttpPost post,
+  required bool Function() allowed,
+  String path = kWebSearchPath,
+  Duration timeout = const Duration(seconds: 12),
+  String blockedReason = kWebSearchBlockedReason,
+}) {
+  final live = remoteWebSearchGateway(post: post, path: path, timeout: timeout);
+  return (q) async {
+    if (!allowed()) {
+      // 注意是 `ok=false`（没有可用的检索源 = **没搜**），不是抛异常：
+      // 抛出去会被当成工具故障进熔断，而"用户没开这个能力"既不是故障也不是失败。
+      return WebSearchOutcome(ok: false, reason: blockedReason);
+    }
+    return live(q);
   };
 }
 
