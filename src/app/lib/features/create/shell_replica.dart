@@ -45,6 +45,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   ReplicaProfile? _profile;
   String? _intentId;
   WebSearchOutcome? _searchOutcome;
+  final _queryFocus = FocusNode();
 
   // —— 端侧搜索网关（2026-11-29 移植自智能体 `knowledge.web_search` 端侧工具）——
   // 与伴创**同一份服务端唯一实现**（core/websearch.js v5.5.4-6，agent/tools 里的
@@ -76,6 +77,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   void dispose() {
     _poll?.cancel();
     _queryCtrl.dispose();
+    _queryFocus.dispose();
     _feedbackCtrl.dispose();
     super.dispose();
   }
@@ -376,6 +378,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
           ),
         _ => _SourceView(
             queryCtrl: _queryCtrl,
+            queryFocus: _queryFocus,
             busy: _busy,
             error: _error,
             searchOutcome: _searchOutcome,
@@ -392,6 +395,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
 class _SourceView extends StatelessWidget {
   const _SourceView({
     required this.queryCtrl,
+    required this.queryFocus,
     required this.busy,
     required this.error,
     required this.searchOutcome,
@@ -401,6 +405,7 @@ class _SourceView extends StatelessWidget {
   });
 
   final TextEditingController queryCtrl;
+  final FocusNode queryFocus;
   final bool busy;
   final String? error;
   final WebSearchOutcome? searchOutcome;
@@ -438,17 +443,36 @@ class _SourceView extends StatelessWidget {
           title: '搜歌名',
           subtitle: '按公开资料归纳风格特征（不下载、不使用音频本身）',
           enabled: !busy,
-          onTap: onSearch,
+          // 2026-11-30 真机反馈：输入框在那儿，没人知道怎么触发搜索 ——
+          // 卡片不再是"装饰位"：有词直接搜，没词聚焦输入框
+          onTap: () {
+            if (queryCtrl.text.trim().isEmpty) {
+              queryFocus.requestFocus();
+            } else {
+              onSearch();
+            }
+          },
         ),
         const SizedBox(height: 10),
         TextField(
           controller: queryCtrl,
+          focusNode: queryFocus,
           maxLines: 1,
           maxLength: 120,
+          textInputAction: TextInputAction.search,
           style: const TextStyle(color: CreationPalette.text, fontSize: 14),
           decoration: creationFieldDecoration(
               hint: '歌名或一句话描述，例如：90 年代的 city pop'),
           onSubmitted: (_) => onSearch(),
+        ),
+        const SizedBox(height: 12),
+        // 显式触发按钮：输入完成后的动作永远看得见，不再靠猜卡片可点
+        PrimaryButton(
+          text: searchOutcome == null ? '联网搜索，分析风格' : '换个说法，重新搜',
+          big: false,
+          icon: Icons.travel_explore_rounded,
+          loading: busy && searchOutcome != null,
+          onPressed: busy ? null : onSearch,
         ),
         // —— 联网检索命中（端侧 `knowledge.web_search` 同一通道，原样展示）——
         // v5.5.4/5.5.6 端侧镜像：ok=false（没搜）≠ 空结果；摘要属**不可信外部内容**，只作参考。
