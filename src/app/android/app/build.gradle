@@ -36,6 +36,36 @@ def mbBuildStamp = { ->
 }()
 def mbVersionName = "${mbGitShort ?: 'unknown'}-${mbBuildStamp}"
 
+// ── 构建身份/构建号的唯一真源在 scripts/agent_build.sh（2026-11-30 下午的第二次加固）──
+// 为什么把算法挪到脚本、这里只认环境变量：构建号必须与**产物的 sha256/mtime/gitHead 一起**被写进
+// sidecar（build/app/outputs/flutter-apk/app-debug.apk.manifest.json）才有意义 —— 两边各算一次，
+// 就会出现"sidecar 说的号 ≠ 包体里的号"，那正是今天骗我们去装了别人包的那类事故。
+// 规则（脚本里，这里只校验不改写）：
+//   · MB_VERSION_CODE = 预留的 epoch 分钟（UTC 计），versionName 的那 12 位 = 同一个分钟在 Asia/Shanghai 的 yyyyMMddHHmm
+//     ⇒ 恒等式 versionCode*60 == epoch(versionName 戳)，可机检；ledger 保证每个分钟只用一次
+//       ⇒ versionCode 严格递增（比"单调不减"更强）、versionName 每轮必不同。
+//       今天中午就是 versionName 恒为 d9a49d8-202611301416 + versionCode 恒为 1，同版本 `-r` 被
+//       MIUI 的 PackageManager 静默跳过（lastUpdateTime 停在 14:18:55，adb 却回 Success）。
+//   · 溢出边界：现在 ≈ 2.99e7，上界取 Android 的 2^31-1（那是公元 6053 年的分钟数），越界一律忽略环境变量。
+// **只在环境变量给出时**才动 versionCode：不设 MB_VERSION_CODE 的裸 `flutter build apk --debug`
+// 行为与今天之前一字不差（继续 flutter.versionCode=1）。这是刻意的 —— 擅自抬高会把同机上别人的
+// release/别人的包判成降级装不进去（A2 ② 的老规矩），抬高这件事只允许发生在我们这条线的入口里。
+def mbEnvVersionName = { ->
+    def v = System.getenv('MB_BUILD_ID')
+    (v != null && (v ==~ /[0-9a-fA-F]{7,40}-\d{12}/ || v ==~ /unknown-\d{12}/)) ? v : null
+}()
+def mbEnvVersionCode = { ->
+    def v = System.getenv('MB_VERSION_CODE')
+    if (v == null || !(v ==~ /\d{1,10}/)) return null
+    long n
+    try { n = Long.parseLong(v) } catch (Throwable ignored) { return null }
+    (n >= 1L && n <= 2147483647L) ? (int) n : null
+}()
+if (mbEnvVersionName != null) mbVersionName = mbEnvVersionName
+if (System.getenv('MB_BUILD_ID') != null && mbEnvVersionName == null) {
+    logger.warn("[musicbox] MB_BUILD_ID='${System.getenv('MB_BUILD_ID')}' 不合身份形状（<git短哈希|unknown>-<12 位分钟戳>），忽略它并用现算的值 ${mbVersionName}")
+}
+
 android {
     namespace = "com.musicbox.musicbox"
     compileSdk = flutter.compileSdkVersion
@@ -127,20 +157,34 @@ android {
     }
 }
 
-// ── 构建身份注入到 debug 变体（见文件头 mbVersionName）──
-// 为什么写在变体层而不是 buildTypes.debug{}：versionName 不在 BuildType 上（放进 debug{} 直接
+// ── 构建身份注入到 debug 变体（见文件头 mbVersionName / mbEnvVersionCode）──
+// 为什么写在变体层而不是 buildTypes.debug{}：versionName **不是** BuildType 的属性（放进 debug{} 直接
 // "Could not set unknown property 'versionName'" 把构建打挂在 configuration 阶段，2026-11-30 踩过）。
-// AGP 8 的变体 API 才是正解，且天然只影响 debug —— release 的 versionName 一字不动。
-// 整块包在 try/catch 里：构建身份是**锦上添花**，任何意外都不许把构建弄失败（退化成 pubspec 的 0.1.0，
-// 端侧那一行照样如实显示，不会谎报）。
+// AGP 8 的变体 API 才是正解，且天然只影响 debug —— release 的 versionName/versionCode 一字不动。
+// 整块包在 try/catch 里：构建身份是**锦上添花**，任何意外都不许把构建弄失败（退化成 pubspec 的 0.1.0/1，
+// 端侧那一行照样如实显示，不会谎报）。versionCode 与 versionName 各自单独 try：
+// 万一某台 AGP 的 VariantOutput 上没有 versionCode 这个 Property，只丢号、不许连累 versionName。
 androidComponents {
     try {
         onVariants(selector().withBuildType("debug")) { variant ->
             variant.outputs.each { output ->
-                output.versionName.set(mbVersionName)
+                try {
+                    output.versionName.set(mbVersionName)
+                } catch (Throwable t1) {
+                    logger.warn("[musicbox] versionName 注入失败（退 pubspec）：${t1.message}")
+                }
+                if (mbEnvVersionCode != null) {
+                    try {
+                        output.versionCode.set(mbEnvVersionCode)
+                    } catch (Throwable t2) {
+                        logger.warn("[musicbox] versionCode 注入失败（退 flutter.versionCode）：${t2.message}")
+                    }
+                }
             }
         }
-        logger.lifecycle("[musicbox] debug versionName = ${mbVersionName}")
+        logger.lifecycle("[musicbox] debug versionName = ${mbVersionName}" +
+                (mbEnvVersionCode != null ? " / versionCode = ${mbEnvVersionCode}（epoch 分钟，来自 scripts/agent_build.sh 的预留）"
+                                          : " / versionCode = flutter.versionCode（未给 MB_VERSION_CODE，号不动）"))
     } catch (Throwable ignored) {
         logger.warn("[musicbox] 构建身份注入失败，versionName 回落 pubspec：${ignored.message}")
     }
