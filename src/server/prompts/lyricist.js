@@ -16,6 +16,7 @@
 'use strict';
 const P = require('./intent');   // chatCompletion / extractJson：全仓唯一 LLM 客户端入口
 const U = require('../core/util');
+const config = require('../config');
 const rules = require('../core/rules');
 
 const SYSTEM = '你是中文流行歌词作者。按给定的主题、情绪、曲风与质感，写一首**能唱**的中文歌词。\n' +
@@ -78,16 +79,30 @@ function userText(f) {
  * @param {{timeoutMs?:number,log?:Function}} [opts]
  * @returns {Promise<{title:string,lyrics:string}|null>}
  */
+// 失败原因要在审计里读得懂：真机 2026-11-30 首版把 AbortError 记成了一串 "20"
+// （DOMException.ABORT_ERR 的数字码），看的人根本不知道是"等死了"还是"没连上"，多排了两轮。
+function unavailableReason(e, tmo) {
+  if (e && (e.name === 'AbortError' || e.code === 20 || e.code === 'ABORT_ERR')) return 'aborted@' + tmo + 'ms';
+  return String((e && (e.message || e.code)) || e).slice(0, 80);
+}
+
 async function writeLyrics(f, opts) {
   const o = opts || {};
+  // 超时**不许自己拍脑袋**：8090 上是思考模型（答案整体落在 reasoning，还要给推理留 token），
+  // 仓库 2026-11-23 就因同样的原因把单轮 LLM 超时从 20s 上调到 60s（config.llmTimeoutMs）。
+  // 本模块 2026-11-30 首版写死过 30s，真机当天被 V41 的假引擎测不出来、却在真模型上稳定
+  // `why='unavailable' detail='20'`（DOMException ABORT_ERR=20）—— 一轮词要 13~18s，
+  // 而它常和 replica 分析/意图卡抢同一个 vLLM，一排队就破 30s。判词见 V41-⑦。
+  const tmo = o.timeoutMs || config.llmTimeoutMs || 60000;
   let raw;
   try {
     raw = await P.chatCompletion(
       [{ role: 'system', content: SYSTEM }, { role: 'user', content: userText(f || {}) }],
-      o.timeoutMs || 30000,
+      tmo,
     );
   } catch (e) {
-    if (o.log) o.log('unavailable', String((e && e.code) || (e && e.message) || e).slice(0, 80));
+    // 审计里要能一眼看出"是等死了还是根本没连上"——写成一串数字害我排了两轮真机
+    if (o.log) o.log('unavailable', unavailableReason(e, tmo));
     return null;                       // 理解服务不可达：诚实退让，不拖垮出歌
   }
   let lyrics = null;
@@ -109,4 +124,9 @@ async function writeLyrics(f, opts) {
   return { title, lyrics };
 }
 
-module.exports = { writeLyrics, _test: { gate, clean, userText, SECTION_RE } };
+module.exports = {
+  writeLyrics,
+  // defaultTimeoutMs 暴露出来是给 V41-⑦ 钉的：本模块的等待时长必须跟着"思考模型"那条
+  // 已经踩过坑的数走（config.llmTimeoutMs），不许再退回拍脑袋的 30s。
+  _test: { gate, clean, userText, SECTION_RE, unavailableReason, defaultTimeoutMs: () => config.llmTimeoutMs || 60000 },
+};

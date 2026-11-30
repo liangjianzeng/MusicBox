@@ -21,7 +21,7 @@ const H = require('./helpers.js');
 
 let S;
 // 假理解服务：本文件唯一 LLM 出口。每条判词编程 content / status，并核对"它真被叫了几次"。
-const llm = { srv: null, port: 0, calls: [], content: '', status: 200 };
+const llm = { srv: null, port: 0, calls: [], content: '', status: 200, delayMs: 0 };
 
 // 一份"能唱"的词：带 [Verse]/[Chorus] 段落标记 + 足够行数（闸门 MIN_LINES=4）
 const GOOD_LYRICS = [
@@ -43,16 +43,21 @@ function startFakeLLM() {
     let body = '';
     req.on('data', (d) => { body += d; });
     req.on('end', () => {
-      if (!/chat\/completions/.test(req.url)) { res.writeHead(404); return res.end('nope'); }
-      let parsed = {};
-      try { parsed = JSON.parse(body); } catch (e) { /* 原样记，判词自己会红 */ }
-      llm.calls.push(parsed);
-      if (llm.status !== 200) {
-        res.writeHead(llm.status, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ error: { message: '上游炸了' } }));
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { content: llm.content } }] }));
+      const reply = () => {
+        if (!/chat\/completions/.test(req.url)) { res.writeHead(404); return res.end('nope'); }
+        let parsed = {};
+        try { parsed = JSON.parse(body); } catch (e) { /* 原样记，判词自己会红 */ }
+        llm.calls.push(parsed);
+        if (llm.status !== 200) {
+          res.writeHead(llm.status, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: { message: '上游炸了' } }));
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: llm.content } }] }));
+      };
+      // delayMs：模拟"思考模型 + 和别人抢同一个 vLLM"的慢响应（真机 2026-11-30 实测一轮词
+      // 13~18s，排队时更久）—— V41-⑦ 靠它验超时没有拍脑袋设短
+      if (llm.delayMs) setTimeout(reply, llm.delayMs); else reply();
     });
   });
   return new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv)));
@@ -62,6 +67,7 @@ function resetLLM(o) {
   llm.calls = [];
   llm.content = (o && o.content) || '';
   llm.status = (o && o.status) || 200;
+  llm.delayMs = (o && o.delayMs) || 0;   // 必须一起归零，否则一条慢响应会毒到后面所有判词
 }
 
 // —— 复刻谱（upload 源最快：不需要 generate→adopt 全链，FakeExecutor 直接产谱）——
@@ -257,5 +263,41 @@ describe('V41 · AI 写词：界面那句「不填就由 AI 写」必须有实�
     assert.strictEqual(payload.instrumental, true, '纯音乐必须照发 instrumental:true，实际=' + JSON.stringify(payload.instrumental));
     assert.ok(!payload.lyrics, '纯音乐不该带歌词');
     assert.deepStrictEqual(lyricsAudit(intentId), [], '没写词就不该留写词审计（留了就是假账）');
+  });
+
+  it('V41-⑦ 等待时长必须跟着"思考模型"那条已踩过坑的数走，不许拍脑袋', async () => {
+    // 真机 2026-11-30（K90 / 8090 上是思考模型，答案整体落在 reasoning）：一轮词实测 13~18s，
+    // 还常和 replica 分析抢同一个 vLLM。本模块首版把超时写死 30s，真机上稳定
+    // `why=unavailable detail=20`（DOMException ABORT_ERR=20）—— 假引擎测不出来，因为假引擎秒回。
+    const L = require('../../src/server/prompts/lyricist');
+    const cfg = require('../../src/server/config');
+    assert.ok(L._test.defaultTimeoutMs() >= (cfg.llmTimeoutMs || 60000),
+      `写词的超时（${L._test.defaultTimeoutMs()}ms）不许短于仓库给思考模型定的单轮 LLM 超时`
+      + `（config.llmTimeoutMs=${cfg.llmTimeoutMs}ms，2026-11-23 就因推理耗时从 20s 上调过）。`
+      + '设回 30s 的后果是：真机上 AI 写词永远不生效，而界面那句「不填就由 AI 写」还在。');
+
+    // ① 真等，不是等两秒就放弃：慢 4s 的模型仍要把词写出来（走真实链路，命中的是本文件假 LLM）
+    resetLLM({ content: goodPayload(), delayMs: 4000 });
+    const u = await S.newGuest();
+    const prof = await freshProfile(u);
+    const { gen } = await toGenerate(u, prof, {});
+    assert.strictEqual(gen.status, 202);
+    assert.strictEqual(await waitJob(gen.json.job_id, u.token), 'done');
+    assert.ok(/\[Verse\]/.test(payloadOf(gen.json.job_id).lyrics || ''),
+      '慢 4s 就写不出词 = 用户界面上那句「不填由 AI 自动写」是空话');
+    resetLLM({ content: goodPayload() });   // 延迟必须撤掉，别毒到后面的判词
+
+    // ② 等死了，审计要写得懂 —— 真机首版把 AbortError 记成一串 "20"，害人多排两轮。
+    //    这里**故意不直调 writeLyrics**：判词进程里的 resolveNode('llm') 指的是真模型 8090
+    //    （这条判词自己撞出来的），闸门里不许打真模型，所以钉它的纯函数形态。
+    const abort = new Error('This operation was aborted');
+    abort.name = 'AbortError';
+    assert.strictEqual(L._test.unavailableReason(abort, 60000), 'aborted@60000ms',
+      '超时要写清"等死了、等了多久"，不许留个数字码让人猜');
+    const domish = new Error('aborted'); domish.code = 20;   // undici 把 AbortError 的 code 落成 20
+    assert.strictEqual(L._test.unavailableReason(domish, 60000), 'aborted@60000ms',
+      'DOMException 形态的 ABORT_ERR(code=20) 也要认出来');
+    assert.strictEqual(L._test.unavailableReason(new Error('fetch failed'), 60000), 'fetch failed',
+      '真连不上与等死了必须分得开（否则运营看不出该重启执行器还是该改超时）');
   });
 });
