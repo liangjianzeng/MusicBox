@@ -11,6 +11,7 @@ import '../../core/state.dart';
 import '../../shared/widgets/primary_button.dart';
 import 'creation_ui.dart';
 import 'intent_flow_page.dart';
+import 'progress_page.dart';
 
 /// 「我的 → 复刻偏好 → 用这个风格再写一首」的预置位：偏好页把谱塞进来，
 /// 本档 initState 时直接进谱面阶段（跳过来源选择），不让用户重走一遍。
@@ -39,13 +40,18 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   String? _error;
   final _queryCtrl = TextEditingController();
   final _feedbackCtrl = TextEditingController();
-  String? _jobId;
+  final _lyricsCtrl = TextEditingController();
   Timer? _poll;
   int _pollTries = 0;
   ReplicaProfile? _profile;
   String? _intentId;
   WebSearchOutcome? _searchOutcome;
   final _queryFocus = FocusNode();
+  // 最近一次派给服务端的来源：分析失败后「重新分析一次」要能原地重发同一单，
+  // 而不是把用户踢回来源页重选（真机反馈：失败只剩一个转圈，连个重试的按钮都没有）
+  String? _lastKind;
+  String? _lastRef;
+  String? _lastTitle;
 
   // —— 端侧搜索网关（2026-11-29 移植自智能体 `knowledge.web_search` 端侧工具）——
   // 与伴创**同一份服务端唯一实现**（core/websearch.js v5.5.4-6，agent/tools 里的
@@ -66,8 +72,10 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     if (preset != null) {
       _profile = preset;
       _phase = 'profile';
-      // 清预置位必须在 postFrame：initState 期间改 provider 会被 Riverpod 拒绝
+      // 清预置位必须在 postFrame：initState 期间改 provider 会被 Riverpod 拒绝。
+      // mounted 判断不许省：这一帧里用户就可能已经离开这一档（那时再碰 ref 就是崩）
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         ref.read(replicaPresetProvider.notifier).state = null;
       });
     }
@@ -79,14 +87,20 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     _queryCtrl.dispose();
     _queryFocus.dispose();
     _feedbackCtrl.dispose();
+    _lyricsCtrl.dispose();
     super.dispose();
   }
 
-  void _fail(String msg) {
+  /// 失败落点**必须显式给**，不许再拿 `_jobId` 猜。这条以前是 `_jobId == null ? 'source' :
+  /// 'analyzing'`，于是猜错过两次：① 分析超时/失败被留在 `analyzing`，而那一屏以前根本不渲染
+  /// 错误 → 用户看到一个永不结束的转圈；② 谱卡页点「按这个风格写一首」建卡失败被踢回来源页，
+  /// 谱和刚写的反馈凭空消失。两处都是真机上"点了没反应"的同一个成因。
+  void _fail(String msg, {String phase = 'source'}) {
     if (!mounted) return;
+    _poll?.cancel();
     setState(() {
       _busy = false;
-      _phase = _jobId == null ? 'source' : 'analyzing';
+      _phase = phase;
       _error = msg;
     });
   }
@@ -104,10 +118,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
         setState(() => _busy = false);
         return;
       }
-      final resp = await ref
-          .read(apiClientProvider)
-          .replicaAnalyze(kind: 'work', ref: work.id, title: work.title);
-      _startPolling('${resp['job_id']}');
+      await _analyzeSource(kind: 'work', srcRef: work.id, title: work.title);
     } catch (e) {
       _fail(e.toString());
     }
@@ -147,10 +158,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
           .replicaUpload(file.path!, filename: file.name);
       if (!mounted) return;
       // 传完立刻交给服务端校验；魔数/时长不符会以 BAD_REQUEST 人话回落到这里
-      final resp = await ref
-          .read(apiClientProvider)
-          .replicaAnalyze(kind: 'upload', ref: uploadId, title: name);
-      _startPolling('${resp['job_id']}');
+      await _analyzeSource(kind: 'upload', srcRef: uploadId, title: name);
     } on IOException catch (e) {
       _fail('读不到这个文件：$e');
     } catch (e) {
@@ -158,13 +166,45 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     }
   }
 
+  /// work / upload 两条通道共同的派单口：记下这次喂给服务端的是什么，
+  /// 分析失败后「重新分析一次」才能原地重发，而不是把用户踢回来源页重选一遍。
+  Future<void> _analyzeSource(
+      {required String kind, String? srcRef, String? title}) async {
+    _lastKind = kind;
+    _lastRef = srcRef;
+    _lastTitle = title;
+    final resp = await ref
+        .read(apiClientProvider)
+        .replicaAnalyze(kind: kind, ref: srcRef, title: title);
+    if (!mounted) return;
+    _startPolling('${resp['job_id']}');
+  }
+
+  /// 分析失败后的原地重试（web 通道不走这里 —— 它是同步归纳，失败就在来源页原地重发）。
+  void _retryAnalyze() {
+    final kind = _lastKind;
+    if (kind == null || _busy) return;
+    setState(() {
+      _error = null;
+      _busy = true;
+    });
+    _analyzeSource(kind: kind, srcRef: _lastRef, title: _lastTitle).catchError((e) {
+      _fail(e.toString(), phase: 'analyzing');
+    });
+  }
+
   // —— 来源③：联网搜歌名 —— 端侧检索（与伴创同一通道，命中**原样可见**）→ 服务端归纳 ——
   Future<void> _analyzeWeb() async {
+    // 三条触发路径（卡片、键盘回车、显式按钮）都汇到这里，忙态只在这一处判 ——
+    // 以前只有卡片压了 enabled，连按回车会并发第二次 analyze，直接吃服务端 6 次/60s 限速
+    if (_busy) return;
     final q = _queryCtrl.text.trim();
     if (q.isEmpty) {
       setState(() => _error = '先填一个歌名或一句描述');
       return;
     }
+    // 收起键盘：搜完命中的公开资料要能看见，别让输入面板一直压在结果上
+    _queryFocus.unfocus();
     setState(() {
       _error = null;
       _busy = true;
@@ -206,7 +246,6 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     setState(() {
       _busy = false;
       _phase = 'analyzing';
-      _jobId = jobId;
       _pollTries = 0;
       _error = null;
     });
@@ -215,7 +254,10 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
       _pollTries++;
       if (_pollTries > 260) {
         t.cancel();
-        _fail('分析超时了，请稍后重试');
+        // 留在 analyzing 这一屏，但**把原因摊开**：以前这里落到一个不渲染错误的转圈页，
+        // 用户看到的是"永远在分析"，而不是"这次没等到结果，可以重来"
+        _fail('等了一轮还没等到结果（分析在服务端可能仍在跑）。可以重新分析一次，或换一个来源。',
+            phase: 'analyzing');
         return;
       }
       try {
@@ -228,7 +270,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
           if (items.isEmpty) {
             _fail(job.note?.isNotEmpty == true
                 ? job.note!
-                : '没能从参考内容归纳出风格特征');
+                : '没能从参考内容归纳出风格特征', phase: 'analyzing');
             return;
           }
           setState(() {
@@ -240,7 +282,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
           t.cancel();
           _fail(job.note?.isNotEmpty == true
               ? job.note!
-              : '分析失败了，请换一个来源重试');
+              : '分析失败了，请换一个来源重试', phase: 'analyzing');
         }
       } catch (_) {
         // 网络抖动：继续等，超时上限兜底
@@ -252,6 +294,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
   Future<void> _startCreate() async {
     final profile = _profile;
     if (profile == null || _busy) return;
+    _queryFocus.unfocus();
     setState(() {
       _busy = true;
       _error = null;
@@ -259,8 +302,11 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     try {
       final text =
           _feedbackCtrl.text.trim().isEmpty ? '照这份风格画像创作' : _feedbackCtrl.text.trim();
-      final iid =
-          await ref.read(apiClientProvider).replicaFeedback(profile.id, text);
+      // 歌词可留空 —— 留空就由服务端 prompts/lyricist.js 按这份画像写（契约 v5.11）。
+      // 这句提示敢写在界面上，前提是那侧真能出词（V40-⑤ 的「承诺 ↔ 能力」对账）。
+      final iid = await ref
+          .read(apiClientProvider)
+          .replicaFeedback(profile.id, text, lyrics: _lyricsCtrl.text.trim());
       if (!mounted) return;
       setState(() {
         _busy = false;
@@ -268,7 +314,8 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
         _phase = 'converge';
       });
     } catch (e) {
-      _fail(e.toString());
+      // 留在谱卡这一屏说原因：以前建卡失败会把用户踢回来源页，刚写的反馈和整张画像凭空消失
+      _fail(e.toString(), phase: 'profile');
     }
   }
 
@@ -276,10 +323,35 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
     _poll?.cancel();
     setState(() {
       _phase = 'source';
-      _jobId = null;
       _profile = null;
       _intentId = null;
+      _lastKind = null;
+      _lastRef = null;
+      _lastTitle = null;
+      _searchOutcome = null; // 上一轮的命中列表不许留在屏上冒充这次的搜索结果
       _error = null;
+    });
+  }
+
+  /// 「我的 → 复刻偏好 → 用这个风格再写一首」的落地：换谱、进谱卡、把上一轮的状态清干净，
+  /// 并把预置位**消费掉**（留着它，下次进这一档会莫名跳进那张旧画像）。
+  void _applyPreset(ReplicaProfile p) {
+    _poll?.cancel();
+    _feedbackCtrl.clear();
+    _queryFocus.unfocus();
+    setState(() {
+      _profile = p;
+      _phase = 'profile';
+      _intentId = null;
+      _lastKind = null;
+      _lastRef = null;
+      _lastTitle = null;
+      _error = null;
+      _busy = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return; // 同上：这一帧之内用户可能已经切走
+      ref.read(replicaPresetProvider.notifier).state = null;
     });
   }
 
@@ -353,24 +425,47 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
 
   @override
   Widget build(BuildContext context) {
+    // 复用谱的落地必须走 listen，不能只在 initState 读一次：root_shell 用 IndexedStack 常驻
+    // 创建页，于是「复刻档 → 我的 → 复刻偏好 → 用这个风格再写一首」这条最常见的路上本 Widget
+    // 早就 mounted 了，initState 不再跑 —— 点了没反应、谱也不换，预置位还一直挂着，下次进这一档
+    // 莫名跳进那张旧画像。ref.listen 按纪律写在 build 里（root_shell initState 那条 ⚠ 同源）。
+    ref.listen(replicaPresetProvider, (prev, next) {
+      if (next == null || identical(prev, next)) return; // 自己消费完清位的那次回调不当新预置
+      _applyPreset(next);
+    });
+    final kbOpen = widget.keyboardOpen ?? MediaQuery.viewInsetsOf(context).bottom > 0;
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 4, 0, 12),
       child: switch (_phase) {
         'analyzing' => _AnalyzingView(
             note: '正在分析这首歌的风格…',
+            error: _error,
+            busy: _busy,
+            canRetry: _lastKind != null,
+            onRetry: _retryAnalyze,
             onCancel: _backToSource,
           ),
         'profile' => _ProfileView(
             profile: _profile!,
             feedbackCtrl: _feedbackCtrl,
+            lyricsCtrl: _lyricsCtrl,
             busy: _busy,
             error: _error,
+            keyboardOpen: kbOpen,
             onStart: _startCreate,
             onChangeSource: _backToSource,
           ),
         'converge' => IntentFlowPanel(
             intentId: _intentId!,
             easy: false,
+            // 复刻档报自己，别借用 easy 推导成「标准」—— 进度页要素卡上那行档位名是给
+            // 用户核对"我刚才做的到底是什么"用的（真机截图里复刻出的歌被标成「标准 · 3 首」）
+            tierLabel: '复刻',
+            // 必须自己接住出歌：面板默认的 pushReplacement 假定它自己独占一条 route，
+            // 而本面板是**嵌在创建 tab 里**的 —— 命中 root navigator 会把整个 RootShell
+            // 顶掉（真机：进度页没有底栏，返回即脱离 App）。标准档同一面板走的是 push。
+            onGenerated: (jobId, brief, retry) => ProgressPage.push(context, jobId,
+                brief: brief, plannedCount: 3, onRetry: retry),
             // 复刻壳的 converge 阶段**只有这一个面板**（create_page 给的是固定高度 Expanded）：
             // 默认 stickyActions=false 的纯 Column 无自滚动，题多时 Q3/确认条会被底部助手条盖死
             //（2026-11-29 真机实录）—— true = 整高 + 题区自滚动 + 操作条钉底。
@@ -382,6 +477,7 @@ class _ShellReplicaState extends ConsumerState<ShellReplica> {
             busy: _busy,
             error: _error,
             searchOutcome: _searchOutcome,
+            keyboardOpen: kbOpen,
             onPickLibrary: _pickFromLibrary,
             onUpload: _analyzeUpload,
             onSearch: _analyzeWeb,
@@ -399,6 +495,7 @@ class _SourceView extends StatelessWidget {
     required this.busy,
     required this.error,
     required this.searchOutcome,
+    required this.keyboardOpen,
     required this.onPickLibrary,
     required this.onUpload,
     required this.onSearch,
@@ -409,144 +506,162 @@ class _SourceView extends StatelessWidget {
   final bool busy;
   final String? error;
   final WebSearchOutcome? searchOutcome;
+  final bool keyboardOpen;
   final VoidCallback onPickLibrary;
   final VoidCallback onUpload;
   final VoidCallback onSearch;
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+    // 主操作放 CreationDock（与另三档同一控件），内容区自己滚：以前主按钮跟着内容滚到底、
+    // 键盘一弹起就把它盖没（真机原话「输入弹框盖住了按钮，不好操作点击」）。
+    // Scaffold 默认 resizeToAvoidBottomInset，键盘弹起时这条 dock 就贴在键盘上方，永远点得到。
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const CreationSectionLabel('选一首你喜欢的歌'),
-        _SourceCard(
-          icon: Icons.library_music_rounded,
-          color: CreationPalette.cyan,
-          title: '从曲库选',
-          subtitle: '用你自己的作品做风格参考，分析最快最准',
-          enabled: !busy,
-          onTap: onPickLibrary,
-        ),
-        const SizedBox(height: 10),
-        _SourceCard(
-          icon: Icons.upload_file_rounded,
-          color: CreationPalette.green,
-          title: '上传音频文件',
-          subtitle: '手机里的歌曲做参考（mp3/wav/m4a ≤20MB，72 小时后自动删除）',
-          enabled: !busy,
-          onTap: onUpload,
-        ),
-        const SizedBox(height: 10),
-        _SourceCard(
-          icon: Icons.travel_explore_rounded,
-          color: CreationPalette.blue,
-          title: '搜歌名',
-          subtitle: '按公开资料归纳风格特征（不下载、不使用音频本身）',
-          enabled: !busy,
-          // 2026-11-30 真机反馈：输入框在那儿，没人知道怎么触发搜索 ——
-          // 卡片不再是"装饰位"：有词直接搜，没词聚焦输入框
-          onTap: () {
-            if (queryCtrl.text.trim().isEmpty) {
-              queryFocus.requestFocus();
-            } else {
-              onSearch();
-            }
-          },
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          controller: queryCtrl,
-          focusNode: queryFocus,
-          maxLines: 1,
-          maxLength: 120,
-          textInputAction: TextInputAction.search,
-          style: const TextStyle(color: CreationPalette.text, fontSize: 14),
-          decoration: creationFieldDecoration(
-              hint: '歌名或一句话描述，例如：90 年代的 city pop'),
-          onSubmitted: (_) => onSearch(),
-        ),
-        const SizedBox(height: 12),
-        // 显式触发按钮：输入完成后的动作永远看得见，不再靠猜卡片可点
-        PrimaryButton(
-          text: searchOutcome == null ? '联网搜索，分析风格' : '换个说法，重新搜',
-          big: false,
-          icon: Icons.travel_explore_rounded,
-          loading: busy && searchOutcome != null,
-          onPressed: busy ? null : onSearch,
-        ),
-        // —— 联网检索命中（端侧 `knowledge.web_search` 同一通道，原样展示）——
-        // v5.5.4/5.5.6 端侧镜像：ok=false（没搜）≠ 空结果；摘要属**不可信外部内容**，只作参考。
-        if (searchOutcome != null) ...[
-          const SizedBox(height: 14),
-          CreationSectionLabel(searchOutcome!.ok
-              ? '联网检索 · 公开资料命中 ${searchOutcome!.results.length} 条'
-              : '联网检索 · 没搜成'),
-          for (final hit in searchOutcome!.results.take(6))
-            Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: CreationPalette.field,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: CreationPalette.border),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            children: [
+              const CreationSectionLabel('选一首你喜欢的歌'),
+              _SourceCard(
+                icon: Icons.library_music_rounded,
+                color: CreationPalette.cyan,
+                title: '从曲库选',
+                subtitle: '用你自己的作品做风格参考，分析最快最准',
+                enabled: !busy,
+                onTap: onPickLibrary,
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(hit.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: CreationPalette.text, fontSize: 12.5)),
-                  if (hit.snippet.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(hit.snippet,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: CreationPalette.muted,
-                            fontSize: 11.5,
-                            height: 1.4)),
-                  ],
-                ],
+              const SizedBox(height: 10),
+              _SourceCard(
+                icon: Icons.upload_file_rounded,
+                color: CreationPalette.green,
+                title: '上传音频文件',
+                subtitle: '手机里的歌曲做参考（mp3/wav/m4a ≤20MB，72 小时后自动删除）',
+                enabled: !busy,
+                onTap: onUpload,
               ),
-            ),
-          if (searchOutcome!.ok && busy)
-            const Padding(
-              padding: EdgeInsets.only(top: 2),
-              child: Text('正在按命中的公开资料归纳风格…',
-                  style:
-                      TextStyle(color: CreationPalette.faint, fontSize: 11.5)),
-            ),
-        ],
-        if (error != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: CreationPalette.field,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: CreationPalette.amber.withValues(alpha: .4)),
-            ),
-            child: Text(
-              error!,
-              style: const TextStyle(
-                  color: CreationPalette.muted, fontSize: 12.5, height: 1.5),
-            ),
+              const SizedBox(height: 10),
+              _SourceCard(
+                icon: Icons.travel_explore_rounded,
+                color: CreationPalette.blue,
+                title: '搜歌名',
+                subtitle: '按公开资料归纳风格特征（不下载、不使用音频本身）',
+                enabled: !busy,
+                // 2026-11-30 真机反馈：输入框在那儿，没人知道怎么触发搜索 ——
+                // 卡片不再是"装饰位"：有词直接搜，没词聚焦输入框
+                onTap: () {
+                  if (queryCtrl.text.trim().isEmpty) {
+                    queryFocus.requestFocus();
+                  } else {
+                    onSearch();
+                  }
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: queryCtrl,
+                focusNode: queryFocus,
+                maxLines: 1,
+                maxLength: 120,
+                textInputAction: TextInputAction.search,
+                style: const TextStyle(color: CreationPalette.text, fontSize: 14),
+                decoration: creationFieldDecoration(
+                    hint: '歌名或一句话描述，例如：90 年代的 city pop'),
+                onSubmitted: (_) => onSearch(),
+              ),
+              const SizedBox(height: 12),
+              // —— 联网检索命中（端侧 `knowledge.web_search` 同一通道，原样展示）——
+              // v5.5.4/5.5.6 端侧镜像：ok=false（没搜）≠ 空结果；摘要属**不可信外部内容**，只作参考。
+              if (searchOutcome != null) ...[
+                const SizedBox(height: 14),
+                CreationSectionLabel(searchOutcome!.ok
+                    ? '联网检索 · 公开资料命中 ${searchOutcome!.results.length} 条'
+                    : '联网检索 · 没搜成'),
+                for (final hit in searchOutcome!.results.take(6))
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: CreationPalette.field,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: CreationPalette.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(hit.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: CreationPalette.text, fontSize: 12.5)),
+                        if (hit.snippet.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(hit.snippet,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: CreationPalette.muted,
+                                  fontSize: 11.5,
+                                  height: 1.4)),
+                        ],
+                      ],
+                    ),
+                  ),
+                if (searchOutcome!.ok && busy)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 2),
+                    child: Text('正在按命中的公开资料归纳风格…',
+                        style:
+                            TextStyle(color: CreationPalette.faint, fontSize: 11.5)),
+                  ),
+              ],
+              if (error != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: CreationPalette.field,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: CreationPalette.amber.withValues(alpha: .4)),
+                  ),
+                  child: Text(
+                    error!,
+                    style: const TextStyle(
+                        color: CreationPalette.muted, fontSize: 12.5, height: 1.5),
+                  ),
+                ),
+              ],
+              if (!keyboardOpen) ...[
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: CreationPalette.field,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Text(
+                    '只学风格，不学身份：我不会提取任何歌手的声纹，也不会复制原曲的旋律和歌词 —— '
+                    '出来的是一首全新的歌，带着它那个味儿。',
+                    style: TextStyle(
+                        color: CreationPalette.faint, fontSize: 11.5, height: 1.6),
+                  ),
+                ),
+              ],
+            ],
           ),
-        ],
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: CreationPalette.field,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: const Text(
-            '只学风格，不学身份：我不会提取任何歌手的声纹，也不会复制原曲的旋律和歌词 —— '
-            '出来的是一首全新的歌，带着它那个味儿。',
-            style: TextStyle(
-                color: CreationPalette.faint, fontSize: 11.5, height: 1.6),
+        ),
+        // 主操作钉底（CreationDock 与另三档同一控件）：键盘弹起时它贴在键盘上方，
+        // 输入完"找不到按钮"这一条真机抱怨到此为止
+        CreationDock(
+          child: PrimaryButton(
+            text: searchOutcome == null ? '联网搜索，分析风格' : '换个说法，重新搜',
+            big: false,
+            icon: Icons.travel_explore_rounded,
+            // 首轮搜索也得转起来：以前 loading 被 `&& searchOutcome != null` 掐掉，
+            // 第一次搜的 60 秒里界面纹丝不动，看着就像按了没反应
+            loading: busy,
+            onPressed: busy ? null : onSearch,
           ),
         ),
       ],
@@ -633,40 +748,91 @@ class _SourceCard extends StatelessWidget {
 
 // ———————— 分析中 ————————
 class _AnalyzingView extends StatelessWidget {
-  const _AnalyzingView({required this.note, required this.onCancel});
+  const _AnalyzingView({
+    required this.note,
+    required this.error,
+    required this.busy,
+    required this.canRetry,
+    required this.onRetry,
+    required this.onCancel,
+  });
 
   final String note;
+  final String? error;
+  final bool busy;
+  final bool canRetry;
+  final VoidCallback onRetry;
   final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
+    // 失败是一屏**终态**，不是一屏还在转的加载态。以前这个视图压根不接 error，
+    // 于是超时/失败/取不到谱三条路都把用户留在一个永不结束的转圈前（真机最像"卡死"的一跳）。
+    final failed = error != null;
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(
-            width: 40,
-            height: 40,
-            child: CircularProgressIndicator(strokeWidth: 2.4),
-          ),
-          const SizedBox(height: 16),
-          Text(note,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!failed)
+              const SizedBox(
+                width: 40,
+                height: 40,
+                child: CircularProgressIndicator(strokeWidth: 2.4),
+              )
+            else
+              const Icon(Icons.cloud_off_rounded,
+                  color: CreationPalette.amber, size: 34),
+            const SizedBox(height: 16),
+            Text(failed ? '这次分析没成' : note,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: CreationPalette.text,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            Text(
+              failed ? error! : '整首歌的分析会花上一点时间',
+              textAlign: TextAlign.center,
               style: const TextStyle(
-                  color: CreationPalette.muted, fontSize: 13)),
-          const SizedBox(height: 6),
-          const Text('整首歌的分析会花上一点时间',
-              style: TextStyle(color: CreationPalette.faint, fontSize: 11.5)),
-          const SizedBox(height: 16),
-          Semantics(
-            button: true,
-            label: '取消分析，换一个来源',
-            child: TextButton(
-              onPressed: onCancel,
-              child: const Text('换一个来源',
-                  style: TextStyle(color: CreationPalette.faint)),
+                  color: CreationPalette.muted, fontSize: 12.5, height: 1.5),
             ),
-          ),
-        ],
+            if (failed) ...[
+              const SizedBox(height: 10),
+              const Text(
+                '（服务端那一单可能还在跑；真跑完了，这份画像会出现在'
+                '「我的 → 复刻偏好」里，不会丢）',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    color: CreationPalette.faint, fontSize: 11.5, height: 1.5),
+              ),
+            ],
+            const SizedBox(height: 16),
+            if (failed && canRetry)
+              Semantics(
+                button: true,
+                label: '重新分析一次',
+                child: PrimaryButton(
+                  text: '重新分析一次',
+                  big: false,
+                  icon: Icons.refresh_rounded,
+                  loading: busy,
+                  onPressed: busy ? null : onRetry,
+                ),
+              ),
+            if (failed && canRetry) const SizedBox(height: 6),
+            Semantics(
+              button: true,
+              label: '取消分析，换一个来源',
+              child: TextButton(
+                onPressed: onCancel,
+                child: const Text('换一个来源',
+                    style: TextStyle(color: CreationPalette.faint)),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -677,16 +843,20 @@ class _ProfileView extends StatelessWidget {
   const _ProfileView({
     required this.profile,
     required this.feedbackCtrl,
+    required this.lyricsCtrl,
     required this.busy,
     required this.error,
+    required this.keyboardOpen,
     required this.onStart,
     required this.onChangeSource,
   });
 
   final ReplicaProfile profile;
   final TextEditingController feedbackCtrl;
+  final TextEditingController lyricsCtrl;
   final bool busy;
   final String? error;
+  final bool keyboardOpen;
   final VoidCallback onStart;
   final VoidCallback onChangeSource;
 
@@ -699,117 +869,144 @@ class _ProfileView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = profile;
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+    // 同来源页：主操作走 CreationDock 钉底，键盘弹起时照样点得到（真机「弹框盖住按钮」）
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        CreationSectionLabel('风格画像', trailing: '把握 ${(p.confidence * 100).round()}%'),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: CreationPalette.surface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: CreationPalette.border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
             children: [
-              Text(_sourceLine,
-                  style: const TextStyle(
-                      color: CreationPalette.faint, fontSize: 11.5)),
-              const SizedBox(height: 10),
-              if (p.degraded)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: CreationPalette.field,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                        color: CreationPalette.amber.withValues(alpha: .4)),
-                  ),
-                  child: const Text(
-                    '这次走的是降级归纳（理解服务没走通），特征来自元数据与词典 —— 结果照常能用，但可能不如平时准。',
-                    style: TextStyle(
-                        color: CreationPalette.muted,
-                        fontSize: 11.5,
-                        height: 1.5),
-                  ),
+              CreationSectionLabel('风格画像', trailing: '把握 ${(p.confidence * 100).round()}%'),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: CreationPalette.surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: CreationPalette.border),
                 ),
-              if (!p.hasFeatures && p.summary.isEmpty)
-                const Text('这份画像没有可展示的特征 —— 回去换一个来源吧。',
-                    style: TextStyle(
-                        color: CreationPalette.muted, fontSize: 12.5)),
-              if (p.moods.isNotEmpty)
-                _featureRow('心情', p.moods, CreationPalette.amber),
-              if (p.genres.isNotEmpty)
-                _featureRow('曲风', p.genres, CreationPalette.green),
-              if (p.styleWords.isNotEmpty)
-                _featureRow('质感', p.styleWords, CreationPalette.blue),
-              if (p.voice.isNotEmpty)
-                _featureRow('谁来唱', p.voice, CreationPalette.violetBright),
-              if (p.bpmEst != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    'BPM 约 ${p.bpmEst}（估）—— 生成前可以改',
-                    style: const TextStyle(
-                        color: CreationPalette.faint, fontSize: 11.5),
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_sourceLine,
+                        style: const TextStyle(
+                            color: CreationPalette.faint, fontSize: 11.5)),
+                    const SizedBox(height: 10),
+                    if (p.degraded)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: CreationPalette.field,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                              color: CreationPalette.amber.withValues(alpha: .4)),
+                        ),
+                        child: const Text(
+                          '这次走的是降级归纳（理解服务没走通），特征来自元数据与词典 —— 结果照常能用，但可能不如平时准。',
+                          style: TextStyle(
+                              color: CreationPalette.muted,
+                              fontSize: 11.5,
+                              height: 1.5),
+                        ),
+                      ),
+                    if (!p.hasFeatures && p.summary.isEmpty)
+                      const Text('这份画像没有可展示的特征 —— 回去换一个来源吧。',
+                          style: TextStyle(
+                              color: CreationPalette.muted, fontSize: 12.5)),
+                    if (p.moods.isNotEmpty)
+                      _featureRow('心情', p.moods, CreationPalette.amber),
+                    if (p.genres.isNotEmpty)
+                      _featureRow('曲风', p.genres, CreationPalette.green),
+                    if (p.styleWords.isNotEmpty)
+                      _featureRow('质感', p.styleWords, CreationPalette.blue),
+                    if (p.voice.isNotEmpty)
+                      _featureRow('谁来唱', p.voice, CreationPalette.violetBright),
+                    if (p.bpmEst != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          'BPM 约 ${p.bpmEst}（估）—— 生成前可以改',
+                          style: const TextStyle(
+                              color: CreationPalette.faint, fontSize: 11.5),
+                        ),
+                      ),
+                    if (p.summary.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text(p.summary,
+                          style: const TextStyle(
+                              color: CreationPalette.muted,
+                              fontSize: 12.5,
+                              height: 1.55)),
+                    ],
+                  ],
                 ),
-              if (p.summary.isNotEmpty) ...[
+              ),
+              const SizedBox(height: 14),
+              const CreationSectionLabel('想改什么，直接说'),
+              TextField(
+                controller: feedbackCtrl,
+                maxLines: 2,
+                maxLength: 500,
+                style: const TextStyle(color: CreationPalette.text, fontSize: 14),
+                decoration: creationFieldDecoration(
+                    hint: '可不填。例如：副歌别太吵，人声再近一点',
+                    dense: true),
+              ),
+              // —— 歌词（契约 v5.11）——
+              // 复刻的产品定义是"词曲全新、只学风格"（v5.7.1），用户本来就没有词可填；而这条链
+              // 以前连 lyrics 都不往下传，于是选了「人声演唱」永远只能拿到纯音乐（AI 能力白做）。
+              // 现在给两件事：① 想自己写的有地方写，且以用户的词为准；② 不写就说清"由 AI 按这份
+              // 画像写" —— 这句承诺由 prompts/lyricist.js 真出词兜着（V40-⑤ 承诺↔能力对账）。
+              const SizedBox(height: 14),
+              const CreationSectionLabel('歌词', trailing: '可不填'),
+              TextField(
+                controller: lyricsCtrl,
+                minLines: keyboardOpen ? 2 : 3,
+                maxLines: keyboardOpen ? 4 : 8,
+                maxLength: 4000,
+                style: const TextStyle(
+                    color: CreationPalette.text, fontSize: 14, height: 1.5),
+                decoration: creationFieldDecoration(
+                    hint: '不填就由 AI 按这份风格画像自动写词；自己写可用 [Verse] / [Chorus] 分段',
+                    dense: true),
+              ),
+              if (error != null) ...[
                 const SizedBox(height: 10),
-                Text(p.summary,
+                Text(error!,
                     style: const TextStyle(
-                        color: CreationPalette.muted,
-                        fontSize: 12.5,
-                        height: 1.55)),
+                        color: CreationPalette.amber, fontSize: 12, height: 1.5)),
               ],
+              const SizedBox(height: 10),
+              Center(
+                child: Semantics(
+                  button: true,
+                  label: '换一首参考歌',
+                  child: TextButton(
+                    onPressed: onChangeSource,
+                    child: const Text('换一首参考歌',
+                        style: TextStyle(color: CreationPalette.faint)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
             ],
           ),
         ),
-        const SizedBox(height: 14),
-        const CreationSectionLabel('想改什么，直接说'),
-        TextField(
-          controller: feedbackCtrl,
-          maxLines: 2,
-          maxLength: 500,
-          style: const TextStyle(color: CreationPalette.text, fontSize: 14),
-          decoration: creationFieldDecoration(
-              hint: '可不填。例如：副歌别太吵，人声再近一点',
-              dense: true),
-        ),
-        if (error != null) ...[
-          const SizedBox(height: 10),
-          Text(error!,
-              style: const TextStyle(
-                  color: CreationPalette.amber, fontSize: 12, height: 1.5)),
-        ],
-        const SizedBox(height: 14),
-        Semantics(
-          button: true,
-          label: '按这份风格画像开始创作',
-          child: PrimaryButton(
-            text: '按这个风格写一首新的',
-            big: true,
-            gradient: true,
-            icon: Icons.auto_awesome_rounded,
-            loading: busy,
-            onPressed: busy ? null : onStart,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Center(
+        CreationDock(
           child: Semantics(
             button: true,
-            label: '换一首参考歌',
-            child: TextButton(
-              onPressed: onChangeSource,
-              child: const Text('换一首参考歌',
-                  style: TextStyle(color: CreationPalette.faint)),
+            label: '按这份风格画像开始创作',
+            child: PrimaryButton(
+              text: '按这个风格写一首新的',
+              big: true,
+              gradient: true,
+              icon: Icons.auto_awesome_rounded,
+              loading: busy,
+              onPressed: busy ? null : onStart,
             ),
           ),
         ),
-        const SizedBox(height: 12),
       ],
     );
   }

@@ -1073,7 +1073,7 @@
         "charged": "credits.per_candidate * count",
         "reason": "gen"
       },
-      "notes": "参数优先级 gen_params(用户点改) > 卡面推导 > 服务端默认；count 只在用户显式点改后覆盖默认（计费交付一致，DEV-LADDER-PAY）。"
+      "notes": "参数优先级 gen_params(用户点改) > 卡面推导 > 服务端默认；count 只在用户显式点改后覆盖默认（计费交付一致，DEV-LADDER-PAY）。要人声而 gen_params.lyrics 为空时，先由 prompts/lyricist.js 按卡面主题/情绪/曲风写一轮词再派单（契约 v5.11）；写词失败一律留空，由执行器按 v5.6.14 如实降级为纯音乐并落 meta.vocal，绝不假装 AI 写过。审计事件 intent.lyrics {by:user|ai, ok, why}。"
     },
     {
       "id": "C-API-PERSONA-LIST-READ-028",
@@ -4080,7 +4080,8 @@
       ],
       "contract": "v5.7.7",
       "request": {
-        "body.text": "自由反馈 ≤500（审核词库强制）"
+        "body.text": "自由反馈 ≤500（审核词库强制）",
+        "body.lyrics?": "用户自己的歌词 ≤4000，可空（审核词库强制）；留空 = 出歌时由 AI 按这份画像写（契约 v5.11）"
       },
       "response": {
         "status": 200,
@@ -4100,7 +4101,7 @@
       "credits": {
         "charged": 0
       },
-      "notes": "建卡+预填+首轮题；后续 answer/patch/generate 全走既有意图卡内核（事务/限流/审核零豁免）；出歌经 POST /v1/intent/:id/generate 计费不变，lineage='replica'。"
+      "notes": "建卡+预填+首轮题；后续 answer/patch/generate 全走既有意图卡内核（事务/限流/审核零豁免）；出歌经 POST /v1/intent/:id/generate 计费不变，lineage='replica'。body.lyrics 留空时由 prompts/lyricist.js 在出歌那一刻按画像写词（契约 v5.11，写词失败一律留空并由执行器如实降级为纯音乐）。"
     },
     {
       "id": "C-API-AGENT-STATUS-127",

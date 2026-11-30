@@ -115,7 +115,8 @@ class CreatePage extends ConsumerWidget {
                       ShellEasy(keyboardOpen: isKeyboardOpen),
                     CreationTiers.tierStandard =>
                       ShellStandard(keyboardOpen: isKeyboardOpen),
-                    CreationTiers.tierReplica => ShellReplica(),
+                    CreationTiers.tierReplica =>
+                      ShellReplica(keyboardOpen: isKeyboardOpen),
                     _ => const ShellPro(),
                   },
                 ),

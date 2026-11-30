@@ -94,7 +94,7 @@ async function executeMusicTicketAction(user, subject, action, args, ticket) {
   if (action === 'music.regenerate') {
     if (subject.type === 'intent') {
       const row = ownIntent(user, subject.id);
-      const r = intentApi.generateIntentInternal(user, row); // 消费意图卡出曲（内部派单，唯一扣费点）
+      const r = await intentApi.generateIntentInternal(user, row); // 消费意图卡出曲（内部派单，唯一扣费点）
       store.log('music.assistant.exec', Object.assign({}, audit, { result: 'regenerate_from_intent', job_id: r && r.body && r.body.job_id, credits_charged: r && r.body && r.body.credits_charged }));
       return { reply: r && r.body && r.body.idempotent ? '这版刚才在出了，不重复扣分。' : '好，按这版意图开始生成，几首候选马上就来。', job_id: r && r.body && r.body.job_id, credits_charged: (r && r.body && r.body.credits_charged) || 0 };
     }

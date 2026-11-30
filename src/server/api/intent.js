@@ -12,6 +12,7 @@ const U = require('../core/util');
 const AC = require('../core/appconfig');
 const dict = require('../prompts/dictionary');
 const intentPrompt = require('../prompts/intent');
+const lyricist = require('../prompts/lyricist');
 const worksApi = require('./works');
 
 const requireUser = auth.requireUser;
@@ -473,27 +474,59 @@ function patchIntentInternal(user, row, body) {
 }
 
 // POST /v1/intent/:id/generate —— 仅 ready；卡变 consumed；按卡组 generate 参数派单
-function generateFromIntent(ctx) {
+async function generateFromIntent(ctx) {
   const user = requireUser(ctx);
   const row = store.get('SELECT * FROM intent_cards WHERE id=?', ctx.params.id);
   if (!row || row.user_id !== user.id) throw new U.ApiError('NOT_FOUND', '意图卡不存在');
   return generateIntentInternal(user, row);
 }
 // 内部 kernel：供端点与音乐助手 regenerate-from-intent 复用（行须已按属主加载）
-function generateIntentInternal(user, row) {
+// async：要人声却没歌词时可能要等 LLM 写一轮词（契约 v5.11），三个调用方都已 await。
+async function generateIntentInternal(user, row) {
   if (row.status === 'consumed') throw new U.ApiError('BAD_REQUEST', '意图卡已使用，请重新生成');
   if (row.status !== 'ready') throw new U.ApiError('BAD_REQUEST', '意图尚未明确，请先完成澄清');
   const card = store.intentOf(row);
   // 契约 v2.19 参数优先级：gen_params（用户显式点改）> 卡面推导 > 服务端默认
   const gp = U.jparse(row.gen_params, {}) || {};
   const p = { ...intentPrompt.genParamsFromCard(card) };
-  for (const k of ['mood', 'tags', 'bpm', 'sec', 'instrumental', 'prompt']) {
+  for (const k of ['mood', 'tags', 'bpm', 'sec', 'instrumental', 'prompt', 'lyrics']) {
     if (gp[k] !== undefined && gp[k] !== null) p[k] = gp[k];
   }
+  const tags = p.tags && p.tags.length ? p.tags : card.genre_hypotheses;
+
+  // —— AI 写词（契约 v5.11，2026-11-30）——
+  // 「人声演唱 + 没歌词」是引擎根本没得可唱的组合：这条意图卡链以前连 lyrics 都不往下传
+  // （参数白名单里没有它），于是复刻/标准档点「人声演唱」永远只能拿到纯音乐，而执行器只能
+  // 按 v5.6.14 如实降级并落 meta.vocal —— 用户等半天拿到一首没人唱的歌，只会以为是自己的问题
+  // （发起人 2026-11-30 原话「否则 AI 能力白做的么」）。
+  // 优先级：用户自己写的词 > AI 写的词 > 留空。写词失败一律留空，让执行器那条诚实护栏兜底 ——
+  // 一次出歌不许被写词打挂，也不许假装「AI 写过了」。
+  let lyrics = typeof p.lyrics === 'string' ? p.lyrics.trim() : '';
+  let lyricsBy = lyrics ? 'user' : null;
+  if (p.instrumental !== true && !lyrics) {
+    const draft = await lyricist.writeLyrics({
+      prompt: card.scene_desc || p.prompt || '',
+      mood: card.mood[0] || p.mood || '',
+      tags, voice: card.voice, bpm: p.bpm, sec: p.sec,
+    }, {
+      log: (why, detail) => store.log('intent.lyrics', {
+        user_id: user.id, intent_id: row.id, by: 'ai', ok: false,
+        why, detail: detail == null ? null : String(detail).slice(0, 120),
+      }),
+    });
+    if (draft) { lyrics = draft.lyrics; lyricsBy = 'ai'; }
+  }
+  if (lyricsBy) {
+    store.log('intent.lyrics', {
+      user_id: user.id, intent_id: row.id, by: lyricsBy, ok: true, chars: lyrics.length,
+    });
+  }
+
   const r = worksApi.dispatchMusic(user, 'intent', {
     prompt: card.scene_desc || p.prompt || '', mood: card.mood[0] || p.mood || '',
-    tags: (p.tags && p.tags.length ? p.tags : card.genre_hypotheses), bpm: p.bpm,
+    tags, bpm: p.bpm,
     sec: p.sec, instrumental: p.instrumental,
+    lyrics: lyrics || undefined,   // 空串与 undefined 都要留空：执行器靠它判「到底有没有词可唱」
     // count 只在用户显式点改过才覆盖默认——用户选 1 首就不发 3 首（计费交付一致，对齐 DEV-LADDER-PAY）
     count: gp.count == null ? config.gen.count_default : gp.count,
     // 契约 v5.7.8（复刻）：溯源随 payload 进 job，adopt 时写 works.gen_params.replica + lineage='replica'

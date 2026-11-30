@@ -420,10 +420,17 @@ class ApiClient {
 
   /// 自由反馈 + 谱 → 服务端预填意图卡并出 ≤3 道收敛题。返回 intent_id，
   /// 之后 answer/patch/generate 全走既有意图卡链（事务/限流/审核零豁免）。
-  Future<String> replicaFeedback(String profileId, String text) async {
+  Future<String> replicaFeedback(String profileId, String text,
+      {String? lyrics}) async {
     final d = await _do(() => _dio.post(
             '/v1/replica/profiles/$profileId/feedback',
-            data: {'text': text}))
+            data: {
+              'text': text,
+              // 留空 = 出歌那一刻由服务端 AI 按这份画像写词（契约 v5.11）；
+              // 填了就以用户的词为准，服务端不许再用 AI 的词覆盖
+              if (lyrics != null && lyrics.trim().isNotEmpty)
+                'lyrics': lyrics.trim(),
+            }))
         as Map;
     return '${d['intent_id']}';
   }

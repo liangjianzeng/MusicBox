@@ -658,7 +658,7 @@ async function executeAgentTicket(user, ticket) {
     bus.intentCard(user.id, fresh.id, 'ready');
     fresh = store.get('SELECT * FROM intent_cards WHERE id=?', fresh.id);
   }
-  const r = intentApi.generateIntentInternal(user, fresh);
+  const r = await intentApi.generateIntentInternal(user, fresh);
   const jobId = r && r.body && r.body.job_id;
   store.log('agent.ticket.applied', { user_id: user.id, ticket_id: ticket.id, intent_id: fresh.id, job_id: jobId || null, count: params.count });
   return {

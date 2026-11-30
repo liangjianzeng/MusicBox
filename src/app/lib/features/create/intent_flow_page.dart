@@ -26,12 +26,18 @@ class IntentFlowPanel extends ConsumerStatefulWidget {
     required this.intentId,
     required this.easy,
     this.stickyActions = false,
+    this.tierLabel,
     this.onGenerated,
   });
 
   final String intentId;
   final bool easy;
   final bool stickyActions;
+
+  /// 进度页要素卡上的档位名。**被嵌进档位壳里用时必须自己报**：以前只能按 `easy` 二选一
+  /// 推成「简约/标准」，于是复刻档嵌同一面板出的歌在进度页被标成「标准 · 3 首」
+  ///（2026-11-29 真机截图）。不传沿用旧推导，另三档行为一字不漂。
+  final String? tierLabel;
 
   /// 生成成功回调（跳进度页）。默认行为：push Replacement 进度页。
   /// 一并交出本次任务要素与「原参数重交」闭包，供进度页显示与重试。
@@ -89,12 +95,17 @@ class _IntentFlowPanelState extends ConsumerState<IntentFlowPanel> {
         .listen((_) => _fetch());
   }
 
+  /// 认领助手上下文的那一刻把写入通道缓存下来 —— dispose 里 ref 已经不能用了（见 dispose）。
+  StateController<AssistantContext>? _assistantCtx;
+
   void _setAssistantContext() {
-    ref.read(assistantContextProvider.notifier).state = AssistantContext(
+    final c = ref.read(assistantContextProvider.notifier);
+    c.state = AssistantContext(
       surface: 'create',
       refs: [AssistantRef('intent', widget.intentId)],
       title: _intent?.sceneDesc ?? '灵感卡',
     );
+    _assistantCtx = c;
   }
 
   bool get _ownsAssistantContext {
@@ -125,9 +136,21 @@ class _IntentFlowPanelState extends ConsumerState<IntentFlowPanel> {
 
   @override
   void dispose() {
-    if (_ownsAssistantContext) {
-      ref.read(assistantContextProvider.notifier).state =
-          const AssistantContext(surface: 'create');
+    // dispose 里一次 ref 都不许碰：ConsumerStatefulElement.unmount 先把元素标成 disposed
+    // 再调 state.dispose()，那时任何 ref.read 直接抛 StateError（2026-11-30 判词抓到）。
+    // 而这一抛会把紧跟其后的 _poll/_wsSub 取消一起带走 —— 真机表现是"离开创建页之后，
+    // 意图卡还在 2.5s 一轮地轮询、WS 也没退订"。复刻档把面板嵌进 tab 之后更容易踩到：
+    // 切走 tab 就是一次数码卸载。写入通道在认领那一刻缓存进 _assistantCtx。
+    final ctx = _assistantCtx;
+    _assistantCtx = null;
+    if (ctx != null) {
+      final cur = ctx.state; // 读 Notifier 本体，不经 ref
+      if (cur.surface == 'create' &&
+          cur.refs.length == 1 &&
+          cur.refs.single.type == 'intent' &&
+          cur.refs.single.id == widget.intentId) {
+        ctx.state = const AssistantContext(surface: 'create');
+      }
     }
     _poll?.cancel();
     _wsSub?.cancel();
@@ -289,7 +312,7 @@ class _IntentFlowPanelState extends ConsumerState<IntentFlowPanel> {
                 : null);
         final brief = TaskBrief(
           action: '生成',
-          tierLabel: widget.easy ? '简约' : '标准',
+          tierLabel: widget.tierLabel ?? (widget.easy ? '简约' : '标准'),
           sourceLabel: switch (it?.sourceKind ?? 'text') {
             'voice' => '按住说话',
             'image' => '拍一张',

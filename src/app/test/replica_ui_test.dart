@@ -100,7 +100,12 @@ void main() {
       expect(find.text(w), findsOneWidget,
           reason: '特征词原样展示，端侧不造词（v5.7.6）');
     }
-    expect(find.text('按这个风格写一首新的'), findsOneWidget);
+    // 主 CTA 钉在 CreationDock 上：不滚动也得够得着（真机抱怨过"按钮被输入面板盖住/找不到"）
+    expect(find.text('按这个风格写一首新的'), findsOneWidget,
+        reason: '主操作不随内容滚走 —— 复刻档以前把它放在 ListView 尾巴上');
+    // 出路（换一首参考歌）排在长内容之后：滚动到它必须找得到，找不回来就是死胡同
+    await tester.scrollUntilVisible(find.text('换一首参考歌'), 160,
+        scrollable: find.byType(Scrollable).first);
     expect(find.text('换一首参考歌'), findsOneWidget);
   });
 

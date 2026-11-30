@@ -232,6 +232,10 @@ function profileFeedback(ctx) {
   const text = String((ctx.body || {}).text || '').trim().slice(0, 500);
   if (!text) throw new U.ApiError('BAD_REQUEST', '请写下你的反馈（哪里像、哪里要改）');
   rules.moderateFields([text]); // 命中词库 → MODERATION_BLOCK（复刻不是审核旁路）
+  // 歌词可给可不给（契约 v5.11）：给了就以用户的词为准，留空则由 AI 在出歌那一刻按这份画像写。
+  // 「留空交给 AI」这句提示敢写在界面上，靠的是 prompts/lyricist.js 真能出词（V40-⑤ 的对账口径）。
+  const lyricsIn = String((ctx.body || {}).lyrics || '').replace(/\r\n?/g, '\n').trim().slice(0, 4000);
+  if (lyricsIn) rules.moderateFields([lyricsIn]); // 用户写的词也过词库，与 text 同一口径
 
   const feat = U.jparse(row.features_json, {}) || {};
   const cat = dict.catalog() || {};
@@ -268,6 +272,9 @@ function profileFeedback(ctx) {
     bpm: row.bpm_est == null ? (feedbackScan.bpm || null) : Math.round(Number(row.bpm_est)),
     prompt: String(row.summary || '').slice(0, 300),
     dims: genderZh ? ['gender'] : [],
+    // 用户的词（可空）。空 = 出歌时由 prompts/lyricist.js 按这份画像写（契约 v5.11）；
+    // 落进 gen_params 后与用户点改同权（v2.19 优先级：gen_params > 卡面推导 > 默认）。
+    lyrics: lyricsIn || null,
     replica: { profile_id: row.id, source_kind: row.source_kind, source_ref: row.source_ref },
   };
   if (feedbackScan.moods.length && card.mood.length < 3) {
