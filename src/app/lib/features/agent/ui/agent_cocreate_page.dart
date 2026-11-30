@@ -143,6 +143,11 @@ class _AgentCocreatePageState extends ConsumerState<AgentCocreatePage> {
 
   @override
   void dispose() {
+    if (_askFocusWaitUser && _askScroll.hasClients) {
+      for (final p in _askScroll.positions) {
+        p.isScrollingNotifier.removeListener(_onUserScrollEnd);
+      }
+    }
     _voice?.dispose();
     _input.dispose();
     _scroll.dispose();
@@ -283,8 +288,70 @@ class _AgentCocreatePageState extends ConsumerState<AgentCocreatePage> {
   final Map<int, GlobalKey> _askKeys = <int, GlobalKey>{};
   GlobalKey _askKey(int qIdx) => _askKeys.putIfAbsent(qIdx, GlobalKey.new);
 
+  /// **缺陷 H 的根因**（2026-11-30 真机定案 FAIL，小米13 `98fc9410`）：
+  ///
+  /// 这颗把手原来只在 [_focusFirstUnanswered] 自己的 post-frame 回调里被 `putIfAbsent` 出来 ——
+  /// 那一刻它**还没挂上任何件**（`currentContext` 必是 null），于是那一回直接放弃；它要等到
+  /// **下一次 build** 才被 `AgentAskPanel` 用出去、才挂得上。也就是说"该答的那一题"永远差一次重建。
+  ///
+  /// 而真机上那一次重建不会来（logcat 铁证 `tmp/evidence/mi13-hfix/logcat-hfix-prefix.txt`）：
+  /// 答一题只改本地 `answers`（`agent_bootstrap._answerAsk`「齐了才发」），且回显「你选了「…」」
+  /// 与「跳过这题 ›」共用同一行 ⇒ 卡区内容高一个字没变（`measuredH 808.0 → 808.0`）⇒
+  /// [_settleCardArea] 里那条 `setState` 也不会响 ⇒ 没有任何东西再触发 build ⇒ 卡区永远停在
+  /// `pixels=0.0`，第三题整张压在裁切线以下 ⇒ 常驻行停在「还差 1 题」、主 CTA 点了空响应。
+  ///
+  /// 修法就一条：**在渲染这一屏之前**把要问的每题的把手都造好（幂等），让它和卡片同一帧挂上。
+  /// 卡片本体、题干、选项、回显、跳过钮照旧一个字不动（见 `agent_ask_panel.dart` 的 `cardKeys`）。
+  void _armAskKeys(AgentUiState state) {
+    for (final q in state.questions) {
+      _askKey(q.qIdx);
+    }
+  }
+
   /// 上一次"滚到该答的那一题"是在什么局面下做的（同一局面不滚第二次，不许跟用户的手打架）。
   String? _askFocusSig;
+
+  /// 把手这一帧还没挂上时**有界**补一次（≤3）。真机上"没有下一次 build"正是这条兜底的用武之地：
+  /// 只靠 `addPostFrameCallback` 不够 —— 没人在排帧时它永远不跑，所以连 `scheduleFrame` 一起叫。
+  static const int _kAskFocusRetries = 3;
+  String? _askFocusPendingSig;
+  int _askFocusRetryLeft = 0;
+
+  /// 用户的手此刻正按在卡区上时挂的那一颗：手停再补这一滚（不等手就滚 = 跟用户抢滚动条）。
+  bool _askFocusWaitUser = false;
+
+  void _scheduleFocusRetry(String sig) {
+    if (_askFocusPendingSig != sig) {
+      _askFocusPendingSig = sig;
+      _askFocusRetryLeft = _kAskFocusRetries;
+    }
+    if (_askFocusRetryLeft <= 0) return;
+    _askFocusRetryLeft--;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusFirstUnanswered(_snapshot());
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  /// 卡区此刻是不是正被人拖着 / 在惯性里。
+  /// 用 `positions` 而不是 `position`：后者断言"只挂了一个 view"，卡区重排的那一瞬可能同时挂着
+  /// 新旧两条 position，真机 logcat 里就见过它 assert（`ScrollController attached to multiple
+  /// scroll views`）—— 抢滚动这种事不能靠断言活着。
+  bool get _cardAreaScrolling =>
+      _askScroll.hasClients && _askScroll.positions.any((p) => p.isScrollingNotifier.value);
+
+  /// 手停之后补那一滚（一次性，自己摘自己）。
+  void _onUserScrollEnd() {
+    if (_cardAreaScrolling) return; // 还在拖 / 惯性里，等它真停下来
+    for (final p in _askScroll.positions) {
+      p.isScrollingNotifier.removeListener(_onUserScrollEnd);
+    }
+    _askFocusWaitUser = false;
+    if (mounted) _focusFirstUnanswered(_snapshot());
+  }
+
+  AgentUiState _snapshot() =>
+      widget.controller?.snapshot ?? ref.read(agentUiProvider.notifier).snapshot;
 
   /// 缺陷 C 的另一半：配额（[_cardExtent]）负责"装得下"，这一颗负责**装不下时也要把该答的
   /// 那一题摆在眼前**。真机上主 CTA 一直停在「还有 1 题没答，可以点「跳过这题」」，
@@ -301,7 +368,22 @@ class _AgentCocreatePageState extends ConsumerState<AgentCocreatePage> {
     final sig = '$target/${state.questions.length}/${state.answers.length}/${state.skipped.length}';
     if (_askFocusSig == sig) return;
     final ctx = _askKey(target).currentContext;
-    if (ctx == null || !ctx.mounted) return;
+    if (ctx == null || !ctx.mounted) {
+      // 把手这一帧还没挂上件（这一帧还没渲染到它）。不能就这样"等下一次重建"——
+      // 真机上答完一题并没有第二次重建会来（见 [_armAskKeys]），所以自己补一帧。
+      _scheduleFocusRetry(sig);
+      return;
+    }
+    if (_cardAreaScrolling) {
+      // 用户的手此刻就在卡区上 ⇒ 这一回不滚，手停再补（sig 还没记账，所以补得上）。
+      if (!_askFocusWaitUser) {
+        _askFocusWaitUser = true;
+        for (final p in _askScroll.positions) {
+          p.isScrollingNotifier.addListener(_onUserScrollEnd);
+        }
+      }
+      return;
+    }
     _askFocusSig = sig;
     Scrollable.ensureVisible(
       ctx,
@@ -476,6 +558,9 @@ class _AgentCocreatePageState extends ConsumerState<AgentCocreatePage> {
   /// 按**内容实际高**给（量法见 [_cardContentKey]），三题一次问齐也够得着最后一张的选项；
   /// 装不下时卡区自己内部滚。
   Widget _lowerArea(AgentUiState state) {
+    // 把手必须在**渲染它的那一次 build 里就存在**（缺陷 H 的根因，见 [_armAskKeys]）：
+    // 卡片本体的 key 由 `AgentAskPanel(cardKeys:)` 用出去，晚一帧就永远挂不上。
+    _armAskKeys(state);
     _settleCardArea(state);
     return SingleChildScrollView(
       key: const ValueKey('agent-card-area'),
