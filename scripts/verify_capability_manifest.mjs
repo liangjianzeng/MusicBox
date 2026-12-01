@@ -16,8 +16,11 @@
 // 用法：
 //   node scripts/verify_capability_manifest.mjs                      # 构建输入清单 vs 期望表（有产物就一并核产物）
 //   node scripts/verify_capability_manifest.mjs --emit               # 只吐清单 JSON（agent_build.sh 写进 sidecar 用）
-//   node scripts/verify_capability_manifest.mjs --apk <apk> [--sidecar <p>] [--ledger <p>] [--line <package>]
+//   node scripts/verify_capability_manifest.mjs --apk <权威apk> [--sidecar <p>] [--ledger <p>] [--line <package>] [--line-id <id>]
 //   node scripts/verify_capability_manifest.mjs --self-test          # 自检：喂一份残缺清单，必须报红（防机检自己变假绿）
+//
+// 缺省核验**本条线的权威产物** …/flutter-apk/${MB_LINE_ID:-agent}/app-debug.apk；
+// 拿共用落地区（scratch）那颗来核 → 直接判红（两条线共用它，"抓错文件"就是今天装错包的形状）。
 //
 // 退出码：0=齐；1=有机检项红（缺档位 / 缺必需工具 / skills 注入为 0 / 身份不合规 / 产物与清单不符）；
 //         2=用法错（缺期望表、缺源文件这类没法判的情况）。
@@ -36,8 +39,20 @@ const TOOLS_DIR = path.join(LIB, 'features', 'agent', 'tools');
 const SKILLS_DIR = path.join(LIB, 'features', 'agent', 'skills');
 const EXPECTED_FILE = path.join(ROOT, 'scripts', 'capability_expected.json');
 const APK_DIR = path.join(APP, 'build', 'app', 'outputs', 'flutter-apk');
-const DEFAULT_APK = path.join(APK_DIR, 'app-debug.apk');
-const DEFAULT_LEDGER = path.join(APK_DIR, '.mb-identity.ledger');
+// 一条线一个权威产物目录（2026-12-01，正文见 CONTRACTS.md「一条线一个工作区、一条线一颗权威产物」）：
+//   · APK_DIR/app-debug.apk      = gradle 的**落地区（scratch）**，两条线共用 → **不是**校验/装包的候选，见到就判红；
+//   · APK_DIR/<lineId>/…          = 权威产物 + sidecar + ledger，**只认这颗**。
+// lineId 与 scripts/mb_apk_identity.sh 的 mb_line_* 同源：MB_LINE_ID（缺省 agent）/ --line-id。
+const LINE_ID = process.env.MB_LINE_ID || 'agent';
+if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(LINE_ID)) {
+  console.error(`✗ 非法 MB_LINE_ID：'${LINE_ID}'（只许字母/数字开头 + 字母/数字/._- ，长 1–32）`);
+  process.exit(2);
+}
+const SCRATCH_APK = path.join(APK_DIR, 'app-debug.apk');
+const AUTH_DIR = path.join(APK_DIR, LINE_ID);
+const DEFAULT_APK = path.join(AUTH_DIR, 'app-debug.apk');
+const DEFAULT_LEDGER = path.join(AUTH_DIR, '.mb-identity.ledger');
+const SHARED_LEDGER = path.join(APK_DIR, '.mb-identity.ledger');
 
 // 身份形状与 scripts/mb_apk_identity.sh 的 MB_ID_RE、端侧 build_number.dart 的 _gitStamp 同源。
 // 三处必须一致：改这里不改别处，就会出现"机检绿、屏幕上那一格却是灰的"。
@@ -534,6 +549,15 @@ function checkManifestAgainstExpected(manifest, entry) {
 /** sidecar / 包体 / ledger 三方：身份与"清单是不是当前这份"。 */
 function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
   const reds = [], warns = [], oks = [];
+  // ⓪ 先认位置：**共用落地区（scratch）上那颗永远不是候选**。
+  //    今天"同一颗 app-debug.apk 在两次拷贝之间被另一条线重编、装到机上缺我这轮代码"就死在这儿 ——
+  //    内容判定当时是绿的，因为抓错了文件。所以这一条判**红**，不是提醒。
+  const absApk = apkPath ? path.resolve(apkPath) : null;
+  const absSc = sidecarPath ? path.resolve(sidecarPath) : null;
+  if (absApk === SCRATCH_APK || absSc === `${SCRATCH_APK}.manifest.json`) {
+    reds.push(`核验的是**共用落地区（scratch）**上的产物 ${rel(SCRATCH_APK)} —— 它由 gradle 硬编码、两条线共用，随时被另一条线重编。`
+      + `本条线的权威产物在 ${rel(DEFAULT_APK)}（lineId=${LINE_ID}），校验/自证/装包**只认那颗**；scratch 上的东西只能移走、不能当产物。`);
+  }
   if (!sidecarPath || !exists(sidecarPath)) {
     reds.push(`没有 sidecar（${sidecarPath || '(未给)'}）—— 没有自证块的产物一律不许上岗（--check 会把它移进 quarantine）`);
     return { reds, warns, oks, skip: true };
@@ -573,6 +597,9 @@ function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
     if (!row) reds.push(`ledger（${rel(ledgerPath)}）里没有 M=${m} 的记录 —— 没登记的号不许上岗`);
     else if (row.vn !== sc.versionName) reds.push(`ledger 说 M=${m} 的 versionName 是 ${row.vn}，sidecar 写的是 ${sc.versionName} —— 号与串不同源，一定有人在别处另算了身份`);
     else oks.push(`versionCode=${m} 严格大于上一轮，且在 ledger 里有「${m}|${row.vn}」记录`);
+  } else if (exists(SHARED_LEDGER)) {
+    warns.push(`本条线 ledger（${rel(ledgerPath)}）还没有，而共用历史账本在 ${rel(SHARED_LEDGER)} —— `
+      + `跑一次唯一入口（bash scripts/agent_build.sh）它会自己把历史复制成 line-scoped 正账；在此之前单调性这条判不了（**是"没查"，不是"查过是绿的"**）`);
   } else {
     warns.push(`没有 ledger（${rel(ledgerPath)}）—— 单调性这条判不了（首次构建属正常，之后不该出现）`);
   }
@@ -582,6 +609,14 @@ function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
     const actual = sha256(apkPath);
     if (actual !== sc.sha256) reds.push(`包体实测 sha256=${actual.slice(0, 12)}… 与 sidecar 说的 ${String(sc.sha256).slice(0, 12)}… 不一致 —— **内容被换过**，这颗不许装`);
     else oks.push(`sha256 与包体实测一致（${actual.slice(0, 12)}…）`);
+    // 位置自证：sidecar 自己写了"我该躺在哪儿"（v2 起），现场不符就是漂移 —— 抓错文件的形状
+    if (sc.authoritativePath && path.resolve(sc.authoritativePath) !== path.resolve(apkPath)) {
+      reds.push(`位置漂移：sidecar 自证的权威位置是 ${sc.authoritativePath}，现场却在 ${path.resolve(apkPath)} —— 这颗不在它该躺的地方（共用 scratch 上的一律先当别人的）`);
+    } else if (sc.authoritativePath) {
+      oks.push(`位置自证：现场正是 sidecar 自证的权威位置（lineId=${sc.lineId || LINE_ID}）`);
+    }
+  } else if (apkPath && exists(SCRATCH_APK)) {
+    warns.push(`权威产物 ${rel(apkPath)} 不存在，而共用落地区上倒是有颗 ${rel(SCRATCH_APK)} —— **别拿它当产物**（那是 gradle 落地区，两条线共用），重新走唯一入口出包`);
   } else {
     warns.push(`没有 apk 文件（${apkPath || '(未给)'}），只核了 sidecar 自己`);
   }
@@ -683,6 +718,14 @@ function parseArgs(argv) {
       case '--sidecar': a.sidecar = argv[++i]; break;
       case '--ledger': a.ledger = argv[++i]; break;
       case '--line': a.line = argv[++i]; break;
+      // --line-id 只用来换"哪条线的权威目录"（与 MB_LINE_ID 同义）；换 id 不等于可以认 scratch 那颗
+      case '--line-id': {
+        const id = argv[++i] || '';
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(id)) fail(`非法 --line-id：'${id}'`, 2);
+        const dir = path.join(APK_DIR, id);
+        a.apk = path.join(dir, 'app-debug.apk'); a.ledger = path.join(dir, '.mb-identity.ledger');
+        break;
+      }
       case '-h': case '--help': a.mode = 'help'; break;
       default: fail(`未知参数：${v}（--help 看用法）`, 2);
     }
@@ -692,9 +735,15 @@ function parseArgs(argv) {
 }
 
 const HELP = `用法：
-  node scripts/verify_capability_manifest.mjs [--apk <apk>] [--sidecar <p>] [--ledger <p>] [--line <package>]
+  node scripts/verify_capability_manifest.mjs [--apk <权威apk>] [--sidecar <p>] [--ledger <p>] [--line <package>] [--line-id <id>]
   node scripts/verify_capability_manifest.mjs --emit
   node scripts/verify_capability_manifest.mjs --self-test
+
+缺省核验的是**本条线的权威产物**（lineId 取 MB_LINE_ID，缺省 agent）：
+  ${DEFAULT_APK}
+  sidecar 同名 .manifest.json；ledger ${DEFAULT_LEDGER}
+共用落地区 ${SCRATCH_APK} 是 gradle 硬编码、两条线共用的 scratch —— **拿它当产物直接判红**，
+它只许被唯一入口 mv 走（永不 rm）。
 
 机检项（红 = 非零退出）：
   · 期望表 required 的档位（智能体 / 复刻）在构建输入里没有 —— 与"这条线本来就不带"分开判（absent 不算红）；
@@ -703,7 +752,8 @@ const HELP = `用法：
   · 服务端技能目录（rank 150）没有调用方（refreshSkills 零调用方那条真丢）；
   · 技能目录冻在装配那一刻（拉回来也进不了 prompt）；
   · versionName 不合身份形状、versionCode 不比 ledger 上一轮大、与 ledger 的号串不同源；
-  · 包体 sha256 与 sidecar 不符；sidecar.capability 与当前构建输入算出的清单不符、或根本没有 capability 块。`;
+  · 包体 sha256 与 sidecar 不符；sidecar.capability 与当前构建输入算出的清单不符、或根本没有 capability 块；
+  · 核验的是共用 scratch 上的那颗，或 sidecar.authoritativePath 与现场位置不符（位置漂移）。`;
 
 function main() {
   const a = parseArgs(process.argv.slice(2));
