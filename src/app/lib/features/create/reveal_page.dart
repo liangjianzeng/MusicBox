@@ -126,10 +126,21 @@ class _RevealPageState extends ConsumerState<RevealPage> {
   int _idx = 0;
   late final Map<String, String> _adopted = Map.of(widget.adopted);
   late final ShelfNotifier _shelf = ref.read(shelfProvider.notifier);
-  /// 必须在 initState 里抓，不能 `late` 惰性求值：`ScaffoldMessenger.of(context)` 会被拖到
-  /// 第一次用到的时候才执行，而第一次用到恰好是 dispose() 里弹「已存暂存架」—— 那时 context 已卸载，
-  /// 内部空断言直接抛异常；崩在卸载中途会把之后打开的页面污染成 ErrorWidget
-  /// （2026-11-27 真机：曲库卡片标题变红字+黄下划线、底部导航整条消失，logcat 见 ScaffoldMessenger.of 栈）。
+  /// 退出时那条「已存进暂存架」的 snackbar 在 **dispose()** 里弹，而那时 context 已经卸载：
+  /// 所以 messenger 必须在还活着的时候抓下来缓存（不能 `late` 惰性求值 —— 那样第一次用到恰好
+  /// 落在 dispose 上，在卸载后的 context 上查祖先直接抛，崩在卸载中途还会把之后打开的页面污染成
+  /// ErrorWidget；2026-11-27 真机：曲库卡片标题变红字+黄下划线、底部导航整条消失）。
+  ///
+  /// 但抓它的地方**不是 initState**（D1，2026-12-01 小米13 真机 debug 红屏，正堵着出歌路）：
+  /// 缓存 messenger 这件事本身依赖"趁 context 活着"，于是当年顺手写进了 initState，可
+  /// `ScaffoldMessenger.of(context)` 是一次继承型依赖登记，Flutter 在 debug 下明令禁止在
+  /// `initState()` 完成之前查祖先 —— 当场红屏
+  /// `dependOnInheritedWidgetOfExactType<_ScaffoldMessengerScope>() or dependOnInheritedElement()
+  /// was called before _RevealPageState.initState() completed.`
+  /// 正解是 **didChangeDependencies()**：它在 initState 之后、首帧 build 之前被调
+  /// （framework.dart 里 `_debugLifecycleState` 已置 initialized），既没错过"dispose 之前抓到"，
+  /// 又是框架自己给出的合法位置。原来这段注释把"缓存"和"在 initState 里缓存"当成同一件事，
+  /// 只给了 initState / late 惰性两个选项，漏掉第三个，等于把注释写反了。
   ScaffoldMessengerState? _messenger;
   bool _quietExit = false; // 内部跳转（再来一批/去曲库）不弹「已存暂存架」
   final Map<String, List<double>> _peaks = {}; // candidateId -> 真 peaks
@@ -151,7 +162,6 @@ class _RevealPageState extends ConsumerState<RevealPage> {
   @override
   void initState() {
     super.initState();
-    _messenger = ScaffoldMessenger.of(context); // 趁 context 还活着抓走；dispose 里只用这个缓存
     _loadPeaks(_cur);
     // 真·播放进度：订阅全局播放器位置/时长，绝不用写死的 0.5 假装在播
     _posSub = _player.positionStream.listen((v) {
@@ -164,6 +174,15 @@ class _RevealPageState extends ConsumerState<RevealPage> {
     scheduleMicrotask(_saveShelf);
   }
 
+  /// 在 initState **之后**、首帧 build **之前**被框架调用（见 [_messenger] 上那段：
+  /// 这是唯一同时满足"还没卸载"和"initState 已完成"的位置，所以 messenger 抓在这里）。
+  /// 依赖变更时也会被重复调用，重复赋值同一个 state 无副作用。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.of(context); // 趁 context 还活着抓走；dispose 里只用这个缓存
+  }
+
   @override
   void dispose() {
     _posSub?.cancel();
@@ -172,9 +191,23 @@ class _RevealPageState extends ConsumerState<RevealPage> {
     // 任何退出路径（✕ / 返回手势 / popUntil）都先把现场落到「曲库 · 暂存」——
     // 这是「很容易点出去就不见了」的根治点
     _saveShelf();
-    if (!_quietExit) {
-      _messenger?.showSnackBar(
-          const SnackBar(content: Text('这几首已存进「曲库 · 暂存」，回来点它就能接着听')));
+    final m = _messenger;
+    assert(m != null,
+        'messenger 没抓到：抓它的位置又跑到 initState 之前/之后没被调了，这条退出提示会静默消失');
+    if (!_quietExit && m != null) {
+      // 卸载这一趟是跟着路由转场在 build pass 里走完的：**当场** showSnackBar 会给祖先
+      // setState，正撞在"框架上锁"那一刻 —— flutter_test 里当场抛
+      // `setState() or markNeedsBuild() called when widget tree was locked`，真机上就是
+      // 2026-11-27 那种"崩在卸载中途、把随后打开的页面污染成红块"。
+      // messenger 是 app 级的，本页卸载之后照样活着 ⇒ 把这一弹挪到本帧之后再发：
+      // 提示一条不丢（它负责告诉用户这几首去了哪），也不在锁里去碰祖先。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // messenger 是 app 级的，正常退出时它比本页活得久；真到了整机拆台的场合就别往
+        // 一棵已经没了的树上弹（ScaffoldMessenger 在没有注册过 Scaffold 时 showSnackBar 直接断言）。
+        if (!m.mounted) return;
+        m.showSnackBar(const SnackBar(
+            content: Text('这几首已存进「曲库 · 暂存」，回来点它就能接着听')));
+      });
     }
     super.dispose();
   }
