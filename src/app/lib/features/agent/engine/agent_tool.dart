@@ -22,18 +22,27 @@ class AgentToolResult {
     this.isError = false,
     this.data,
     this.degradation,
+    this.degradationNotice,
   });
 
-  factory AgentToolResult.error(String message, {String? degradation}) =>
-      AgentToolResult(content: message, isError: true, degradation: degradation);
+  factory AgentToolResult.error(String message,
+          {String? degradation, String? degradationNotice}) =>
+      AgentToolResult(
+        content: message,
+        isError: true,
+        degradation: degradation,
+        degradationNotice: degradationNotice,
+      );
 
-  factory AgentToolResult.json(Object? value, {String? note, String? degradation}) =>
+  factory AgentToolResult.json(Object? value,
+          {String? note, String? degradation, String? degradationNotice}) =>
       AgentToolResult(
         content: note == null
             ? _encode(value)
             : '$note\n${_encode(value)}',
         data: value is Map ? Map<String, dynamic>.from(value) : null,
         degradation: degradation,
+        degradationNotice: degradationNotice,
       );
 
   /// 回填模型的文本。
@@ -45,11 +54,24 @@ class AgentToolResult {
   /// 结构化原件，只给 UI/审计用，不进模型。
   final Map<String, dynamic>? data;
 
-  /// **降级留痕**（可归因）：工具没失败、但少做了某件事时填一句原因。
+  /// **降级留痕**（可归因，= 审计那份）：工具没失败、但少做了某件事时填一句原因。
   ///
-  /// 循环会把它汇总进 [AgentRunResult.warnings]，供界面与审计追责 ——
+  /// 循环会把它汇总进 [AgentRunResult.warnings]（前面还带 `${工具名}：` 前缀），供审计追责 ——
   /// 「服务端少给一个字段」于是变成一次看得见的降级，而不是端侧崩溃。
+  /// 这一份**必须**留着工具名与被操作的 id（`load_skill` 少了技能 id 就查不出是哪一份手册），
+  /// 也因此它**不许**直接上屏：上屏走下面那条。
   final String? degradation;
+
+  /// **屏幕上那一行**（= 屏幕那份，人话），与 [degradation] 是**两条数据**，不是同一条删过字。
+  ///
+  /// 三条规矩（2026-12-02，lead 拍板 + 老板定过的死规矩）：
+  ///  1. 产生时就不含内部名 / raw id（§11.5）—— 端侧**不许**写上屏前的正则删字，
+  ///     "先写脏再洗"就是那条死规矩的反面；
+  ///  2. 一个字不提钱（v5.9.8 红线，`scripts/verify_agent_ui.mjs` 扫得到本文件）；
+  ///  3. 没出网的事不许说成出过网，出过网的也不许说成"没问过服务器"。
+  /// 留空 = 这个工具没写屏幕那份，由执行器换成一句**不点名**的通用实话
+  /// （见 `agent_runner.dart`），**绝不许把 [degradation] 搬上屏**。
+  final String? degradationNotice;
 }
 
 /// 工具层短名别名（写工具时不必带 Agent 前缀，两个名字同源）。

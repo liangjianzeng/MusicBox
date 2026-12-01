@@ -45,10 +45,21 @@ class AgentRunResult {
     this.transportCode,
     this.sessionId,
     this.warnings = const [],
+    this.degradationNotices = const [],
   });
 
-  /// 本回合的**可归因降级**清单（工具少做了什么、为什么）。界面可提示，审计可追责。
+  /// 本回合的**可归因降级**清单（审计那份：`工具名：原因`，带被操作的 id）。
+  ///
+  /// 它是查事故的凭据，**不是**上屏的那一行 —— 上屏走下面那份。两份是两条数据，
+  /// 谁也不许拿对方删字当己方（2026-12-02，lead 拍板；判词 `test/agent_manual_card_status_truth_test.dart`）。
   final List<String> warnings;
+
+  /// 本回合降级**上屏那一行**（屏幕那份，人话，零内部名 / 零 raw id / 零钱字）。
+  ///
+  /// 由工具自己写（`AgentToolResult.degradationNotice`），执行器只搬运不改字；
+  /// 防腐层把它拼成 `TurnFinished.notice`。与 [warnings] 同序同源（同一次降级两条各一句），
+  /// 但**内容不同**：那份留内部名给审计，这份给人看。
+  final List<String> degradationNotices;
 
   /// 服务端创建/复用的智能体会话 id（宿主该存下来，下一回合带回来）。
   final String? sessionId;
@@ -227,6 +238,10 @@ class AgentRunner {
     final perToolCalls = <String, int>{};
     final loadedSkills = <String>[];
     final runWarnings = <String>[];
+    // 同一次降级的**两份数据**（2026-12-02，lead 拍板）：上面那份是可归因的审计（带工具名与
+    // 被操作的 id，查事故用），下面那份是屏上那一行（工具自己写的人话，零内部名）。
+    // 屏上那行**永远不许**从 `runWarnings` 搬 —— 那是"先写脏再洗"，老板定过死规矩的反面。
+    final runNotices = <String>[];
     var trippedOnlyRounds = 0; // 连续「只会调已停用能力」的轮数（连续两轮才收口）
     var step = 0;
     var wrapups = 0;
@@ -254,6 +269,7 @@ class AgentRunner {
           transportCode: code,
           sessionId: currentSessionId,
           warnings: List.unmodifiable(runWarnings),
+          degradationNotices: List.unmodifiable(runNotices),
         );
 
     String composedSystem() => composeAgentSystemPrompt(
@@ -415,7 +431,9 @@ class AgentRunner {
           // 用户看见过的那些字就是这一轮的答复 —— 以它收口，并如实留一条警告。
           text = _streamed.toString().trim();
           if (text.isNotEmpty) {
-            runWarnings.add('这一轮的收尾没带回全文，这里用的是已经说出来的那些字');
+            const note = '这一轮的收尾没带回全文，这里用的是已经说出来的那些字';
+            runWarnings.add(note); // 审计那份
+            runNotices.add(note); // 屏幕那份：这一句是执行器自己写的人话，零内部名，两份同源同句
           }
         }
         if (text.isEmpty) {
@@ -459,6 +477,7 @@ class AgentRunner {
                   perToolCalls: perToolCalls,
                   loadedSkills: loadedSkills,
                   warnings: runWarnings,
+                  notices: runNotices,
                 )));
         for (final o in produced) {
           if (o.message != null) newMessages.add(o.message!);
@@ -555,6 +574,7 @@ class AgentRunner {
     required Map<String, int> perToolCalls,
     required List<String> loadedSkills,
     required List<String> warnings,
+    required List<String> notices,
   }) async {
     final name = call.name.trim();
     AgentTool? tool;
@@ -688,9 +708,19 @@ class AgentRunner {
       ));
     }
 
-    // 工具自报的降级（少做了某件事）→ 汇总成可归因告警，界面与审计都要看得见。
+    // 工具自报的降级（少做了某件事）→ **两条数据**：
+    //  · `warnings`（审计那份）带上前缀 `${工具名}：`，内部名与被操作的 id 都留着 —— 查事故靠它；
+    //  · `notices`（屏幕那份）用工具自己写的人话（`AgentToolResult.degradationNotice`），
+    //    零内部名、零 raw id。工具没写屏幕那份时**不许**把审计那份搬上屏，
+    //    退成一句由 `activityLabel`（§11.5 里那张"上屏用的人话"）带的实话。
     final note = result.degradation?.trim() ?? '';
-    if (note.isNotEmpty) warnings.add('${tool.name}：$note');
+    if (note.isNotEmpty) {
+      warnings.add('${tool.name}：$note');
+      final screen = result.degradationNotice?.trim() ?? '';
+      notices.add(screen.isNotEmpty
+          ? screen
+          : '${tool.activityLabel}，有一步少做了点什么，这一趟先按现有信息继续。');
+    }
 
     // 技能装载留痕：台账变了 = 首次装载；没变 = 同会话去重命中。
     if (!result.isError && tool.name == loadSkillToolName) {
@@ -702,8 +732,15 @@ class AgentRunner {
         if (skillName.isNotEmpty && !loadedSkills.contains(skillName)) {
           loadedSkills.add(skillName);
         }
+        // 「这一趟到底为这份手册出过网没有」由**工具**在 `ToolResult.data['remote']` 里带上来
+        // （`tools/load_skill_tool.dart` 从 `SkillProvider.skillTextOutcome` 的三个分支里得出的
+        // 事实）。界面右侧那几个字只认这一个凭据 —— 这里与界面上都不许按名字反推：
+        // 内置点名表管的是"卡上念哪个中文名"，与"这一趟出不出过网"是两件事。
+        final remoteFetched = result.data?['remote'] == true;
         _emit(AgentSkillLoaded(
-            skillName: skillName.isEmpty ? tool.name : skillName, deduped: deduped));
+            skillName: skillName.isEmpty ? tool.name : skillName,
+            deduped: deduped,
+            remote: remoteFetched));
       }
     }
 

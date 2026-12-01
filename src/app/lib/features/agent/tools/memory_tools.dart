@@ -70,13 +70,17 @@ AgentTool buildMemoryWriteTool({required AgentMemoryStore memory, int rank = 105
           '记不下这条：${RemoteAgentMemory.kBadKeyHint} '
           '（你刚才写的是「$rawKey」）',
           degradation: '偏好键名不合格已端侧拦下（未发请求）',
+          // 屏幕那份：审计那句里的"键名/端侧/未发请求"是查事故的说法，给人看要说成人话。
+          degradationNotice: '这条偏好没记上：那个名字不合规矩，我先拦下了，没去麻烦后台。',
         );
       }
 
       // 三层分工守门：数据走词典、方法走技能，偏好层不是垃圾桶。
       final violation = memoryLayerViolation(value);
       if (violation != null) {
-        return ToolResult.error(violation, degradation: '内容属数据/方法层，已挡在偏好层外');
+        return ToolResult.error(violation,
+            degradation: '内容属数据/方法层，已挡在偏好层外',
+            degradationNotice: '这条没记进偏好：它是说法与步骤那一类，偏好那一层不收。');
       }
 
       final res = await memory.write(key: normalized, value: value);
@@ -120,6 +124,7 @@ AgentTool buildMemoryForgetTool({required AgentMemoryStore memory, int rank = 10
         return ToolResult.error(
           '删不掉：${RemoteAgentMemory.kBadKeyHint}（你刚才写的是「$rawKey」）',
           degradation: '偏好键名不合格已端侧拦下（未发请求）',
+          degradationNotice: '那条偏好没删掉：那个名字不合规矩，我先拦下了，没去麻烦后台。',
         );
       }
       final removed = await memory.remove(normalized);
@@ -128,6 +133,9 @@ AgentTool buildMemoryForgetTool({required AgentMemoryStore memory, int rank = 10
           '「$normalized」这次没删掉（可能服务端没回话）。'
           '请如实告诉用户没删掉，别当作已经忘掉。',
           degradation: '删除失败：$normalized（服务端未确认）',
+          // 屏幕那份不许念键名（`$normalized` 是内部代号，连模型那边都被叮嘱"别对用户念键名"），
+          // 审计那份必须留着它 —— 两条数据，不是同一条删过字。
+          degradationNotice: '那条偏好这次没删掉：后台没确认，我没把它当成已经删了。',
         );
       }
       return ToolResult.json(

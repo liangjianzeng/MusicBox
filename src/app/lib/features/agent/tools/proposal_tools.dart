@@ -112,6 +112,16 @@ const String kNoSessionDegradation =
 String? _degradationOf(String? sessionId) =>
     (sessionId == null || sessionId.trim().isEmpty) ? kNoSessionDegradation : null;
 
+/// 上面那一次降级的**屏幕那份**（人话那份，与 [kNoSessionDegradation] 是两条数据）。
+///
+/// 审计那句里的 `session_id`、「会话可归因」是查事故的说法，念给用户就是黑话（§11.5）；
+/// 屏上要说的是他真需要知道的那件事：**票还是照常出，仍然得他点一下才算开工**。
+const String kNoSessionDegradationNotice =
+    '这次没挂上会话，草稿照常写成一张票，还是得你点一下才算开工。';
+
+String? _degradationNoticeOf(String? sessionId) =>
+    (sessionId == null || sessionId.trim().isEmpty) ? kNoSessionDegradationNotice : null;
+
 /// 建议类工具共用的话术：**不得**说「已完成」（CONTRACTS.md:828），也不许演假动作。
 ///
 /// 三种收尾各说各的实话 —— 真机上坏就坏在"票根本没发出去，却照着'等用户确认'的话术念"，
@@ -222,6 +232,8 @@ AgentTool buildProposeCardPatchTool({AgentProposalHandler? onProposal, int rank 
           ..['intent_id'] = receipt?.intentId ?? proposal.payload['intent_id'],
         note: _proposalNote('改任务单', receipt),
         degradation: _degradationOf(ctx.sessionId),
+        // 屏幕那份（两条数据里的第二条）：审计那句留在 `degradation` 里给查事故用。
+        degradationNotice: _degradationNoticeOf(ctx.sessionId),
       );
     },
   );
@@ -271,6 +283,8 @@ AgentTool buildProposeGenerateTool({AgentProposalHandler? onProposal, int rank =
           },
         note: _proposalNote('准备产出', receipt),
         degradation: _degradationOf(ctx.sessionId),
+        // 屏幕那份（两条数据里的第二条）：审计那句留在 `degradation` 里给查事故用。
+        degradationNotice: _degradationNoticeOf(ctx.sessionId),
       );
     },
   );
@@ -312,7 +326,8 @@ AgentTool buildProposeMvShotReworkTool(
       final receipt = await onProposal?.call(proposal);
       return ToolResult.json(proposal.toJson(),
           note: _proposalNote('镜头重拍', receipt),
-          degradation: _degradationOf(ctx.sessionId));
+          degradation: _degradationOf(ctx.sessionId),
+          degradationNotice: _degradationNoticeOf(ctx.sessionId));
     },
   );
 }

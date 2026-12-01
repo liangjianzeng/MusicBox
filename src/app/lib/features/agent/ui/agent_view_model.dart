@@ -8,6 +8,7 @@ import '../../../core/connectivity.dart';
 import '../../create/style_options.dart';
 import '../agent_web_search.dart';
 import '../engine/agent_offline_copy.dart';
+import '../skills/agent_skill.dart' show AgentSkillSource;
 // 步骤文案的单一真源住在**工具自己那一侧**（`tools/*.dart` 的 `k*ActivityLabel` 常量）。
 // 这边只是兜底表引用它们 —— 真跑一次工具时上屏的是 `tool.activityLabel`
 // （`engine/agent_runner.dart:653` → `agent_bootstrap.dart:601` → 本文件「label 非空优先」），
@@ -197,7 +198,9 @@ class StepManualLoaded extends AgentEvent {
   const StepManualLoaded({
     required this.toolCallId,
     required this.skillName,
+    this.source,
     this.deduped = false,
+    this.remote = false,
   });
 
   final String toolCallId;
@@ -206,8 +209,27 @@ class StepManualLoaded extends AgentEvent {
   /// `voice-casting`；服务端下发的用别的名字）。界面按它出**人话**名，不外泄内部名。
   final String skillName;
 
+  /// 这份手册**来自哪一层**（`agent_bootstrap.dart:630` 从真技能层 `SkillProvider.byName`
+  /// 现查出来带下来）。卡上要说清"是哪一份"，而内部名一个字符都不许上屏（§11.5），
+  /// 于是"来路"是这一跳唯一还能诚实说出口的信息 —— 给 `null` 就是装配没告诉我们，
+  /// 那时连来路也不许猜（判词见 `test/agent_manual_card_server_skill_test.dart`）。
+  ///
+  /// ⚠️ 它只回答"这份手册是哪一层的"，**不**回答"这一趟出过网没有" —— 后者是下面那个字段。
+  /// 状态字认的是后者；卡片文案认的是前者。两个展示位各认各的凭据，谁也不许替对方判
+  /// （"名字在内置表里就算本机"就是替对方判了，判词当场红）。
+  final AgentSkillSource? source;
+
   /// 同会话已装载过（去重命中）：这一趟没取新东西，文案不许说"又取到一份"。
   final bool deduped;
+
+  /// 这一趟**真的**为这份手册打过 `GET /v1/agent/skills/:name` 并取回了正文
+  /// （`engine/agent_runner.dart` 从 `ToolResult.data['remote']` 带的原样事实，
+  /// 源头是 `SkillProvider.skillTextOutcome` 那三个分支里唯一出网的那一支）。
+  ///
+  /// 它是这张卡右侧状态字的唯一凭据（判据在 `engine/agent_offline_copy.dart:agentManualStepTruth`）：
+  /// 真出过网 ⇒ 「服务器已回话」；没出网 + 内置层 ⇒ 「本机自带，没问过服务器」；
+  /// 没出网 + 下发/用户层（缓存命中）⇒ 不给状态字。缺省 `false` = 没自证就按没出网算。
+  final bool remote;
 }
 
 
@@ -492,23 +514,46 @@ String agentHumanToolLabel(String name) {
     // 端侧**有真工具**的行，2026-12-01 起一律引用工具那一侧的常量，本表不再自己写句子
     // （判词 `test/agent_activity_label_single_source_test.dart`）：真跑工具时上屏的是
     // `activityLabel`，这里另写一句就是死字 + 会说谎的展示位。
-    // 还留着自由文案的只有两类：① 端侧没有对应工具的那几行（`music.set_card` / `memory_set`
-    // 之流，历史包袱，本轮只判不动）；② 今天恰好与工具同句的几行（`job.status` / `intent.read`
-    // / `memory.forget` / `agent.ask_user` / 三条 propose…）—— 它们还没并成引用，但判词 H
-    // （真装配注册表逐个工具比 `activityLabel == 表里那句`）已经把它们钉住，谁劈成两套当场红。
+    // 还留着自由文案的只剩两类：
+    //  ① 端侧没有对应工具、但**逐行登记在册**的那几行（`music.set_card` / `music.adjust_params` /
+    //    `music.memory` / `memory_get`）—— 判词 I 按名字点名管着它们（名单外多一行就红），
+    //    判词 J 管着它们的句子不许与某条活通道的真句相近，判词 K 管着它们不许带完成时口吻。
+    //    为什么这几行是**死字**：屏幕读这张表只有一条通道（本文件 `agentHumanToolLabel(call.name)`
+    //    在 label 缺省时兜底），而 `call.name` 只可能来自注册表；模型喊了一个注册表里没有的名字，
+    //    引擎发的是 `AgentToolDeprecated`（`agent_bootstrap.dart:643-650`，念「这条路现在走不通」），
+    //    压根不查这张表。
+    //  ② 今天恰好与工具同句的几行（`job.status` / `intent.read` / `memory.forget` /
+    //    `agent.ask_user` / 三条 propose…）—— 它们还没并成引用，但判词 H
+    //    （真装配注册表逐个工具比 `activityLabel == 表里那句`）已经把它们钉住，谁劈成两套当场红。
+    //
+    // 2026-12-02 摘掉的四行（`memory_set` 是 lead 点名的那条，其余三行是同一条判词顺手抓出来的）：
+    //  `'memory_set': '我记下了你的偏好'`      —— 端侧/服务端都没有这个工具（`src/server` 全仓 0 命中，
+    //    偏好走 `memory.write` / `memory.forget`），句子却与 `memory.write` 的真句「我记下了这个偏好」
+    //    只差两个字（判词 J），还是完成时口吻（判词 K）：替一条不存在的路宣布"记下了"。
+    //  `'music.set_title': '我改好了标题'`      —— 同上，「改好了」是完成时（改标题今天没有工具，
+    //    真改标题走 `music.propose_card_patch` 那张要用户点头的票）。
+    //  `'memory_delete': '我删掉了那条偏好'`    —— 删偏好走 `memory.forget`（真句「我把那条偏好撤掉了」），
+    //    这行是它的近重复死孪生（判词 J + K）。
+    //  `'music.generate': '我准备把这首歌做出来'` —— 出歌必须由 `music.propose_generate` 出票、用户确认，
+    //    端侧没有 `music.generate` 这个工具；这句话正是"票没确认前不许说办成了"（CONTRACTS.md:828）
+    //    里"准备把它做出来"那一档。
+    // 今天再有人想加这种行，判词 I 当场红；哪天真注册了同名工具，那一行必须改成引用工具的
+    // `activityLabel`（判词 H），不许在这里自己编一句。
     'library.search': kLibrarySearchActivityLabel, // 刻意带「你的」：读的是用户自己的作品，与 catalog.lookup 查平台目录区分开
     // 单一真源（D2 定案）：真工具调用走的是引擎带下来的 `activityLabel`，这张表只对
     // "没有 label 的步骤"兜底 —— 过去它在这里另写了一句「我去查了一下外面的说法」，
     // 于是屏幕上一句、代码里另一句（读代码的人以为屏幕上会出现后者）。同一条通道不许
     // 有两套话，所以这里引用工具用的那一个常量。
     'knowledge.web_search': kWebSearchActivityLabel,
-    'music.set_card': '我把你的想法记进卡里',
-    'music.set_title': '我改好了标题',
-    'music.adjust_params': '我调了要用的说法',
-    'music.memory': '我看了看你平时的偏好',
-    'memory_set': '我记下了你的偏好',
-    'memory_get': '我看了看你的偏好',
-    'memory_delete': '我删掉了那条偏好',
+    'music.set_card': '我把你的想法记进卡里', // 死表行（端侧无此工具，助手侧的票面动作名）：在册，见判词 I 名单
+    'music.adjust_params': '我调了要用的说法', // 死表行（同上）：在册，见判词 I 名单
+    'music.memory': '我看了看你平时的偏好', // 死表行（读的口吻，端侧无此工具）：在册，见判词 I 名单
+    'memory_get': '我看了看你的偏好', // 死表行（抄上游的名字，端侧无此工具）：在册，见判词 I 名单
+    // 2026-12-02 这里少四行：`memory_set`（「我记下了你的偏好」）/ `music.set_title`（「我改好了标题」）/
+    // `memory_delete`（「我删掉了那条偏好」）/ `music.generate`（「我准备把这首歌做出来」）。
+    // 四个名字端侧与服务端都没有工具（见上面那条注释逐行的判决），句子全是完成时口吻，
+    // 其中两句还与 `memory.write` / `memory.forget` 的真句只差两个字 —— 判词 I/J/K 一并抓出来删了。
+    // 今天到不了屏幕的句子不许留在表里：它会骗下一个读代码的人，也会在真注册同名工具那天劈成两套。
     // `load_skill` 这一行 2026-12-01 并成了工具那一句（判词 A/B/C/D）。这里**刻意保留**的分叉
     // 不是"表 vs 工具"，而是「通用句 vs 点名句」：卡最终念的是 [agentManualCardText] 那句
     // 「翻出《曲风配方》这份做法」，通用那句只归"还不知道是哪一份"的那一段（刚开卡 / 结果没回来 /
@@ -518,14 +563,20 @@ String agentHumanToolLabel(String name) {
     //    服务端下发层真合进来了（`skills/agent_skills_refresh.dart`），屏上是 N 份；
     //  · 同屏并排要先点「看」—— 收起态只摆最近一条 (+钉住的 job)，`ui/agent_step_tile.dart:505-511`；
     //  · 成功的卡会被逐张点名（本文件 `StepManualLoaded` 那一档），念的本来就不是同一句；
-    //  · 而「本机自带」对**服务端下发的正文**（`GET /v1/agent/skills/:name`）是假的 —— 真要说
-    //    "没出网"的地方是状态字「本机自带，没问过服务器」（`engine/agent_offline_copy.dart:58`）。
+    //  · 而「本机自带」对**服务端下发的正文**（`GET /v1/agent/skills/:name`）是假的 ——
+    //    2026-12-02 起这条谎收掉了：那张卡右侧的状态字不再由本文件硬写 `localOnly`，
+    //    改由"这一趟真为这份手册打过网络没有"点档（`StepManualLoaded.remote` →
+    //    `engine/agent_offline_copy.dart:agentManualStepTruth`，判词
+    //    `test/agent_manual_card_status_truth_test.dart`）：真出过网 ⇒ 「服务器已回话」；
+    //    内置那三份照旧 ⇒ 「本机自带，没问过服务器」；下发那份命中缓存 ⇒ 不给状态字。
+    //    卡片这边永远只说来路，不替状态字代言（`agentManualCardText` 的注释写着这条分工）。
     // 两套各管各的展示位，谁也不许把它们改成一样（判词 F/G 钉着）。
     'load_skill': kLoadSkillActivityLabel,
     // 提问卡这一步必须有一句自己的人话：落到兜底那句「助手正在办一件事」，
     // 用户会不知道屏幕上突然出现的三张卡片是谁在问什么（§11.5：步骤要说人话）。
     'agent.ask_user': '我把要问你的事列成了选项',
-    'music.generate': '我准备把这首歌做出来',
+    // `'music.generate'` 那一行（「我准备把这首歌做出来」）2026-12-02 删：端侧没有这个工具，
+    // 出歌走 `music.propose_generate` 出票 + 用户确认票，"准备把这首歌做出来"是替没发生的事宣布开工。
     'music.propose_card_patch': '我把这张任务单整理好了',
     'music.propose_generate': '我把这次要做的事列成清单了',
     'mv.propose_shot_rework': '我把这个镜头要改的地方写好了',
@@ -551,6 +602,11 @@ String agentHumanToolLabel(String name) {
 /// 读完仍然不知道它翻了什么、翻了有什么用。要么别出这张卡，要么就把是哪一份、干什么用说清
 /// （老板那句「不知所谓」的正解；2026-12-01 复核：旧注释说"同屏三张卡念同一句"已过期，
 /// 依据见上面 `load_skill` 那一行的注释与判词 F/G）。
+///
+/// ⚠️ **这份表只许装内置集**（`test/agent_manual_card_server_skill_test.dart` 那条"证据"判词
+/// 当场拦着）：把某个**下发**技能的名字硬编码进来，就是下一个会说谎的展示位 —— 下发集是运营侧
+/// 改的（`src/server/core/agentskills.js` 的 SEEDS 与 `agent_skills.delivered`），今天叫
+/// 《曲风配方》的那份明天可能换成别的内容，而我们的中文名还挂在它身上。
 const Map<String, (String, String)> _kAgentBuiltinManuals =
     <String, (String, String)>{
   'interview-opening': ('开场三问', '按它一次问齐情绪、谁来唱、曲风'),
@@ -558,20 +614,91 @@ const Map<String, (String, String)> _kAgentBuiltinManuals =
   'voice-casting': ('人声选角', '按它把人声与性别单独落位，不被曲风挤掉'),
 };
 
+/// 认不出名字的那几档（= 不在 [_kAgentBuiltinManuals] 里的）该念的话。**一个字都不许带 raw id**。
+///
+/// 为什么退成"说清来路"而不是把服务端的 `description` 抄上来当名字：
+///  * 下发响应里**没有**"给人看的名字"这个字段 —— 表 `agent_skills` 的列是
+///    `name/description/body/rank/kind/enabled/delivered/updated_at`（`src/server/core/store.js:400-409`），
+///    目录响应只递 `name/description/rank/kind`（`src/server/core/agentskills.js:166` 的 SELECT →
+///    `src/server/api/agent.js:431-434`），正文响应同一批字段（`api/agent.js:436-443`）；
+///    端侧 `RemoteSkillSource.fetchCatalog` 读到的也就那几个（`skills/remote_skill_source.dart:63-77`）。
+///  * `description` 是运营侧写的"这份手册干什么用"，**不是名字**，而且是自由文本：服务端种子里
+///    `budget-explain` 那句写着「讲清这次要花多少积分、为什么，以及怎么少花；不许许诺新开会话能重置额度」
+///    （`src/server/core/agentskills.js:112-113`）—— 原样搬上卡就把钱与配额的字样念给了用户
+///    （v5.9.8 红线：智能体一个字都不提钱）。
+///  * 于是这里只说**我们真知道**的那件事：它来自哪一层。不假装知道里面写了什么，也不替它编一个
+///    中文名 —— 下发集是运营侧随时会换的，硬编码一个中文名就是下一个会说谎的展示位。
+const String _kAgentManualServerLabel = '翻出一份服务端给的做法';
+const String _kAgentManualServerDedupLabel = '这份服务端给的做法刚才已翻过';
+const String _kAgentManualBundledLabel = '翻出一份 App 里带着的做法';
+const String _kAgentManualBundledDedupLabel = '这份 App 里带着的做法刚才已翻过';
+const String _kAgentManualPlainLabel = '翻出一份这次拿到的做法';
+const String _kAgentManualPlainDedupLabel = '这份做法刚才已翻过';
+const String _kAgentManualNoNameDetail = '这份做法没带给人看的名字，按它写的步骤往下做';
+const String _kAgentManualDedupDetail = '这一趟没取新东西，照上文那份做';
+
+/// 上面那六句（用来认出"哪些卡是没名字的"，好给并排的几张排第几）。
+const List<String> _kAgentManualUnknownLabels = <String>[
+  _kAgentManualServerLabel,
+  _kAgentManualServerDedupLabel,
+  _kAgentManualBundledLabel,
+  _kAgentManualBundledDedupLabel,
+  _kAgentManualPlainLabel,
+  _kAgentManualPlainDedupLabel,
+];
+
+/// 这张卡是不是"没名字"那一档（`agentManualCardText` 自己产的那几句之一，含带序号的那形）。
+bool _looksLikeUnnamedManualCard(String label) =>
+    _kAgentManualUnknownLabels.any((b) => label == b || label.startsWith('$b（'));
+
 /// 一张"翻手册"的卡该念出来的标题与结果行（见 [StepManualLoaded]）。
 ///
 /// 标题 = 动词 + 具体对象（哪一份），结果行 = 拿到什么、拿来干什么。两行不许同义重复。
-({String label, String detail}) agentManualCardText(String skillName,
-    {bool deduped = false}) {
+///
+/// 两条红线（2026-12-02 真机 K40 量到第一条，帧 `tmp/evidence/k40-labels/crops/AO0-1.png`）：
+///  1. **内部名不许上屏**（§11.5）。旧写法在认不出名字时排了一个 `'《$name》'`，于是屏上念的是
+///     「翻出《create-pipeline》这份做法 / 按这份手册往下做」—— 把模型填的调用参数念给了用户。
+ ///  2. **「本机自带」不归这里说**。那是状态字（`engine/agent_offline_copy.dart:58`）的话，
+ ///     而状态字从 2026-12-02 起按"这一趟真打过网络没有"点档（`agentManualStepTruth`）——
+ ///     对服务端下发的正文它既不念「本机自带」（那是 APK 里带着的东西的话），
+ ///     命中缓存那一趟也不演「服务器已回话」。卡片这边只说真知道的来路，不替状态字代言。
+///
+/// [source] = 这份手册来自哪一层（[StepManualLoaded.source]）。null = 装配没说，那就连来路都不猜。
+/// [unnamedOrdinal] = 它是这份会话里第几份"没名字的"（两份并排时屏上必须互相分辨得开，
+/// 否则摘掉 raw id 就退化成老板那句「不知所谓」；由 reducer 现数当前步骤流，
+/// 见 `StepManualLoaded` 那一档 —— 序号里不许带范围词，理由写在那儿）。
+({String label, String detail}) agentManualCardText(
+  String skillName, {
+  bool deduped = false,
+  AgentSkillSource? source,
+  int? unnamedOrdinal,
+}) {
   final name = skillName.trim();
   final known = _kAgentBuiltinManuals[name];
-  final who = known != null ? '《${known.$1}》' : '《$name》';
-  final purpose = known?.$2 ?? '按这份手册往下做';
+  if (known != null) {
+    final who = '《${known.$1}》';
+    return (
+      // 去重命中 = 这一趟什么都没新取，只是提醒模型照上文做 —— 卡上就得这么说，
+      // 不许再念一遍"翻出了什么"（那又是一次同义复读）。
+      label: deduped ? '$who刚才已翻过' : '翻出$who这份做法',
+      detail: deduped ? _kAgentManualDedupDetail : known.$2,
+    );
+  }
+  final base = switch (source) {
+    AgentSkillSource.server => deduped ? _kAgentManualServerDedupLabel : _kAgentManualServerLabel,
+    AgentSkillSource.builtin =>
+      deduped ? _kAgentManualBundledDedupLabel : _kAgentManualBundledLabel,
+    // 用户自己存的那层、以及装配没告诉我们来路的那些：只说"拿到了"，不替它认领任何来路。
+    AgentSkillSource.user => deduped ? _kAgentManualPlainDedupLabel : _kAgentManualPlainLabel,
+    null => deduped ? _kAgentManualPlainDedupLabel : _kAgentManualPlainLabel,
+  };
+  final n = unnamedOrdinal;
   return (
-    // 去重命中 = 这一趟什么都没新取，只是提醒模型照上文做 —— 卡上就得这么说，
-    // 不许再念一遍"翻出了什么"（那又是一次同义复读）。
-    label: deduped ? '$who刚才已翻过' : '翻出$who这份做法',
-    detail: deduped ? '这一趟没取新东西，照上文那份做' : purpose,
+    // 序号**刻意不带"这一轮"这种范围词**：步骤流跨回合不清屏（`TurnStarted` 那一档只把
+    // 没等到结果的旧卡标成"没等到结果"，整份列表留着），所以它数的是"这份会话里排第几"。
+    // 范围说错也是一句谎，宁可只说个光秃秃的序号。
+    label: (n != null && n > 1) ? '$base（第 $n 份）' : base,
+    detail: deduped ? _kAgentManualDedupDetail : _kAgentManualNoNameDetail,
   );
 }
 
@@ -1768,21 +1895,44 @@ class AgentUiController extends StateNotifier<AgentUiState> {
           _push(AgentEntryRole.notice, '有一步没办成，我换个说法再试');
         }
 
-      case StepManualLoaded(:final toolCallId, :final skillName, :final deduped):
+      case StepManualLoaded(
+            :final toolCallId,
+            :final skillName,
+            :final deduped,
+            :final source,
+            :final remote,
+          ):
         // 「我翻出这套做法」→ 点名是哪一份、干什么用。说不出来路的一张卡就是老板那句「不知所谓」。
         final step = _stepById(toolCallId);
         if (step == null) break;
-        final card = agentManualCardText(skillName, deduped: deduped);
+        // 认不出名字的（= 内置点名表以外的那些）内部名不许上屏，于是并排两份时会念成同一句。
+        // 现数一下当前步骤流里"已经有几份没名字的"给它排个号 —— 只数我们自己在 `agentManualCardText`
+        // 产的那几句，不去猜别人的卡，也不引入任何新状态（改了名的旧卡自然不算）。
+        // 数的是**这份会话**（步骤流跨回合不清屏），所以序号那句不许写"这一轮"（见上面函数注释）。
+        final unnamed = _kAgentBuiltinManuals.containsKey(skillName.trim())
+            ? null
+            : 1 +
+                state.steps
+                    .where((s) => s.id != toolCallId && _looksLikeUnnamedManualCard(s.label))
+                    .length;
+        final card = agentManualCardText(skillName,
+            deduped: deduped, source: source, unnamedOrdinal: unnamed);
         state = state.copyWith(
           steps: <AgentStep>[
             ...state.steps.map((s) => s.id == toolCallId
                 ? s.copyWith(
                     label: agentHuman(card.label),
                     detail: agentHuman(card.detail),
-                    // 内置手册一个字节都没出网：这一趟**没有**服务器背书，就不配成功态。
-                    // 直接给这一档、不从 state 反推 —— 引擎只在工具**真回话**时才发这条事件，
-                    // 而"回了话"在我们这儿是 localOnly（不是 done，也不是 failed）。
-                    truth: AgentStepTruth.localOnly,
+                    // 右侧那几个字（状态字）**不再硬写** `localOnly`（2026-12-02，lead 拍板）。
+                    // 上一手把卡面改成「翻出一份服务端给的做法」之后，这里还钉着
+                    // 「本机自带，没问过服务器」—— 同一张卡两句话互相打脸（真机 K40 帧
+                    // `tmp/evidence/k40-labels/crops/AO0-1.png` 右侧就是那几个字）。
+                    // 判据只认"这一趟真为这份手册打过 `GET /v1/agent/skills/:name` 没有"
+                    // （`remote`，工具那一侧的事实），三档都在既有六档之内：见
+                    // `engine/agent_offline_copy.dart:agentManualStepTruth`。
+                    // 内置那三份照旧走 `localOnly`（`test/agent_offline_screen_test.dart:425-428` 钉着），
+                    // 下发那份命中缓存时既不演「服务器已回话」也不说「本机自带」—— 不给状态字。
+                    truth: agentManualStepTruth(remoteFetched: remote, source: source),
                   )
                 : s),
           ],

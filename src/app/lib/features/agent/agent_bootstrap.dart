@@ -627,10 +627,23 @@ class AgentBridgeSession
       // 只对紧跟着 `load_skill` 的那一条发；其余情况宁可不发，也不给一张对不上号的卡。
       final callId = _lastToolCallId;
       if (callId == null || _lastToolName != AgentRunner.loadSkillToolName) return;
+      // 卡要说出"是哪一份"，而内部名一个字符都不许上屏（§11.5，真机 K40 帧
+      // `tmp/evidence/k40-labels/crops/AO0-1.png`：屏上念的是《create-pipeline》）。
+      // 于是这一跳必须把**两件独立的事实**一并带下来，界面自己一样都不许猜：
+      //  · `source`：这份手册来自哪一层（服务端下发 150 / APK 内置 100 / 用户 200）—— 现问真技能层，
+      //    别在这儿自己抄一份名单；台账里查不到（会话中途技能被摘掉 / 装配没给技能层）就递 null，
+      //    宁可含糊，不许替它认领来路。
+      //  · `remote`：**这一趟**到底为这份手册打过 `GET /v1/agent/skills/:name` 没有 ——
+      //    由工具在 `ToolResult.data['remote']` 里带上来（源头 `SkillProvider.skillTextOutcome`
+      //    那三个分支里唯一出网的那一支），右侧状态字只认它（`agentManualStepTruth`）。
+      //    两个字段刻意分开：卡面念哪个中文名归 `source`，右侧念哪一档归 `remote`，
+      //    拿"名字在内置表里"去点状态字，就会在"下发那份顶掉同名内置那份"那天念出谎话。
       return _out.add(StepManualLoaded(
         toolCallId: callId,
         skillName: e.skillName,
         deduped: e.deduped,
+        source: engine.skills.byName(e.skillName)?.source,
+        remote: e.remote,
       ));
     }
     if (e is eng.AgentToolSkipped) {
@@ -729,15 +742,28 @@ class AgentBridgeSession
         // 就**不要再补一条空 TurnFinished**（第二遍空收口 = 同一句「没拿到结果」并排两遍）。
         final selfHit = r.transportCode != null &&
             kAgentSelfInflictedCodes.contains(r.transportCode);
+        // **审计那份**原样落痕（`工具名：原因`，带被操作的 id）。2026-12-02 之前这一份被直接
+        // 拼进了屏上那行，于是真机上念出来的是「load_skill：正文取用失败：create-pipeline（…）」——
+        // 内部名与技能 id 给了用户（§11.5）。今天分叉成两条数据：屏上走下面那份，
+        // 这一份留在日志里 —— 它一个字都不许少，`load_skill_tool.dart:107` 的可归因性
+        // 全靠这些字（查事故时"是哪一份手册的正文没送达"就得靠它）。
+        for (final w in r.warnings) {
+          agentStreamTrace('degrade 审计那份（不上屏）· $w');
+        }
         final degradedNotice = <String>[
           if (r.transportError != null && !selfHit) '理解服务暂时没接上，你的输入已保留，可稍后重试。',
           if (r.budget != null) '这一轮被预算护栏拦住了。',
-          ...r.warnings,
+          // **屏幕那份**：由工具自己在产生处写好人话（`AgentToolResult.degradationNotice`
+          // → `AgentRunResult.degradationNotices`），零内部名、零 raw id、零钱字。
+          // 这里**不许**搬 `r.warnings`（那是审计那份），也不许在本文件写正则去删字 ——
+          // 老板定过死规矩：端侧不许上屏前用正则删模型/上游的话；"先写脏再洗"是同一类错。
+          ...r.degradationNotices,
         ].join(' ');
         final carriesNothingNew = selfHit &&
             _turnFinishedEmitted &&
             r.budget == null &&
-            r.warnings.isEmpty;
+            r.warnings.isEmpty &&
+            r.degradationNotices.isEmpty;
         if (!carriesNothingNew && !_out.isClosed) {
           _out.add(TurnFinished(
             ok: false,

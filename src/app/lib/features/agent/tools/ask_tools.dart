@@ -141,6 +141,8 @@ AgentTool buildAskUserTool({AgentAskHandler? onAsk, int rank = 95}) {
           '别把题目写成正文让用户打字，也不要替他选：'
           '要么按常规做法直接往下做，要么把还缺的那一件事用一句话说清楚。',
           degradation: '没有可用的提问通道，这次没能出可点选的提问卡',
+          // 屏幕那份（人话那份）：审计那句里的"通道"是我们内部的说法，这里说人话。
+          degradationNotice: '这次没能把要问你的事做成可点选的卡片，我按现有信息继续。',
         );
       }
       await handler(parsed.request!);

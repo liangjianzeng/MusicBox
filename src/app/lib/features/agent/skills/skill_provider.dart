@@ -13,6 +13,27 @@ import 'agent_skill.dart';
 /// 服务端正文取用器（`GET /v1/agent/skills/:name`）。取不到返回 null。
 typedef SkillBodyLoader = Future<String?> Function(String name);
 
+/// 一次正文取用的**结果 + 来路**（2026-12-02，为修状态字那条谎加的）。
+///
+/// 为什么非要在这里把 `remoteFetched` 说出口：界面上「翻出一份服务端给的做法」那张卡的
+/// 右侧状态字，唯一诚实的判据是**这一趟到底打过网络没有**，而这件事只有下面
+/// [SkillProvider.skillTextOutcome] 那三个分支知道：
+///  · `!s.bodyPending` ⇒ 读的是本地正文（APK 里带着的内置手册，**或**上一次取回后回填过的下发正文）；
+///  · `await loader(name)` ⇒ 这一趟真打了 `GET /v1/agent/skills/:name`；
+///  · 没有 loader / 取回空 ⇒ 压根没拿到，调用方须如实降级。
+/// 上层（`tools/load_skill_tool.dart` → `AgentSkillLoaded` → `ui/StepManualLoaded`）只**搬运**
+/// 这一个事实，谁都不许自己猜（尤其不许拿"名字在内置表里"当"没出网"的证据 ——
+/// 下发那份按 rank 顶掉同名内置那份时就会念成谎话）。
+typedef SkillTextOutcome = ({
+  String text,
+
+  /// 这一趟**真的**为这份手册出过网（`GET /v1/agent/skills/:name` 并拿到了正文）。
+  bool remoteFetched,
+
+  /// 这份手册来自哪一层（`null` = 目录里查不到）。来路与"出不出网"是两件独立的事实。
+  AgentSkillSource? source,
+});
+
 /// 技能装载台账（方案 §4.7 缺口 A：上游 `load_skill` 每次都全量返回正文，
 /// 同会话重复装载会把 40~90 行 body 重复注入 N 次，很快吃光上下文）。
 ///
@@ -157,19 +178,34 @@ class SkillProvider {
   /// 按需取正文：本地有就用本地的，服务端技能走 `GET /v1/agent/skills/:name`。
   ///
   /// 取不到返回空串 —— 调用方必须**如实报错**，不许拿目录里的一行摘要冒充正文。
-  Future<String> skillTextAsync(String name) async {
+  /// 只要文本的调用方走这一个；需要知道"这一趟有没有出网"的调用方
+  /// （`tools/load_skill_tool.dart`）走 [skillTextOutcome]。
+  Future<String> skillTextAsync(String name) async => (await skillTextOutcome(name)).text;
+
+  /// [skillTextAsync] 的完整版：**连同"这一趟是否真出过网"一起交出来**。
+  ///
+  /// 三个分支各是一个事实，不许在上层用名字反推（判据见 [SkillTextOutcome] 的注释）：
+  /// 真打过网络的那一支才配让界面念「服务器已回话」。
+  Future<SkillTextOutcome> skillTextOutcome(String name) async {
     final s = byName(name);
-    if (s == null) return '';
-    if (!s.bodyPending) return _wrap(s.name, s.kind, s.body);
+    if (s == null) return (text: '', remoteFetched: false, source: null);
+    // ① 本地正文：内置那三份是 APK 里带的；下发那份则是上一次取回后回填的（这一趟没出网）。
+    if (!s.bodyPending) {
+      return (text: _wrap(s.name, s.kind, s.body), remoteFetched: false, source: s.source);
+    }
+    // ② 装配没给正文取用器：这份下发手册此刻取不到，如实报空（不猜、不编）。
     final loader = remoteBodyLoader;
-    if (loader == null) return '';
+    if (loader == null) return (text: '', remoteFetched: false, source: s.source);
+    // ③ 这一趟真打了 `GET /v1/agent/skills/:name` —— `remoteFetched` 只有这一支为真。
     final body = (await loader(name))?.trim() ?? '';
-    if (body.isEmpty) return '';
+    if (body.isEmpty) return (text: '', remoteFetched: false, source: s.source);
     // 回填进目录集：同会话第二次装载直接命中本地，不再打服务端。
+    // （回填之后再来一次走的就是①那一支：同一份、同一个名字，`remoteFetched` 却翻成 false ——
+    //  这正是"判据必须来自这一趟的事实、不能来自名字"的现场。）
     _all = _all
         .map((e) => e.name == name ? _tag(e.copyWith(body: body), e.rank, e.source) : e)
         .toList();
-    return _wrap(s.name, s.kind, body);
+    return (text: _wrap(s.name, s.kind, body), remoteFetched: true, source: s.source);
   }
 
   /// 装载形态：带上 kind（method / orchestrator），模型据此知道这是「怎么做」而非「是什么」。

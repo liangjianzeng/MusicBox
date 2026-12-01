@@ -21,6 +21,8 @@
 ///  3. **一个字都不提钱**（v5.9.8 红线，scripts/verify_agent_ui.mjs 扫得到本文件）。
 library;
 
+import '../skills/agent_skill.dart' show AgentSkillSource;
+
 /// 一张步骤卡此刻的**真相**。配色与状态字由 `ui/agent_step_tile.dart` 按这个枚举取，
 /// 不再由 `ok` 一个布尔直接映射成绿色 —— 真机上"办好了"就是那样点亮的。
 enum AgentStepTruth {
@@ -91,6 +93,13 @@ AgentStepTruth agentStepTruth({
 bool agentMayShowSuccess(AgentStepTruth truth) => truth == AgentStepTruth.serverDone;
 
 /// 只读本机的步骤（内置做法、纯本地换算）。服务端下发的手册正文要走网络，**不在**这一列。
+///
+/// ⚠️ 这一份名单是**按工具名**判的兜底口径，只在"没有逐次凭据"时说话（例如 `ToolResultReceived`
+/// 那条还在半路、界面上那张卡还没等到点名）。`load_skill` 这条**整体**算本机本来就偏粗：
+/// 它命中服务端下发那一层时，正文是 `GET /v1/agent/skills/:name` 取回来的。
+/// 所以那张卡右侧的状态字**不**走这一列，走下面的 [agentManualStepTruth]（逐次凭据）。
+/// 这里今天不动它 —— 它是 `agentToolIsServerBacked` 的输入，被 `test/agent_offline_*` 那几组
+/// 判词钉着；要收紧得连那些判词一起改。
 const Set<String> kAgentLocalOnlyTools = <String>{'load_skill'};
 
 /// 这一步有没有服务器背书。默认"有"——**缺省必须是"要自证"**的方向：
@@ -98,6 +107,45 @@ const Set<String> kAgentLocalOnlyTools = <String>{'load_skill'};
 bool agentToolIsServerBacked(String toolName, {bool remoteReached = true}) {
   if (!remoteReached) return false;
   return !kAgentLocalOnlyTools.contains(toolName.trim());
+}
+
+/// 「翻出一份做法」那张卡**右侧那几个字**该点哪一档（2026-12-02，lead 拍板）。
+///
+/// 现场（真机 K40 帧 `tmp/evidence/k40-labels/crops/AO0-1.png`）：卡念「翻出一份**服务端给**的
+/// 做法」，右侧却念「**本机自带，没问过服务器**」—— 一张卡上两句话互相打脸。病根是
+/// `ui/agent_view_model.dart` 的 `StepManualLoaded` 那一档把状态字**硬写**成
+/// [AgentStepTruth.localOnly]，而 `load_skill` 命中服务端那一层时正文是
+/// `GET /v1/agent/skills/:name` 取回来的（本文件 93-100 行的注释早就写着"下发正文要走网络，
+/// 不在 [kAgentLocalOnlyTools] 这一列"）。
+///
+/// 判据只认**一件事实**：这一趟到底为这份手册打过网络没有（[remoteFetched]）。
+/// 它的源头是 `SkillProvider.skillTextOutcome` 那三个分支里唯一真出网的那一支，经
+/// `ToolResult.data['remote']` → `AgentSkillLoaded.remote` → `StepManualLoaded.remote` 走到这里。
+/// **刻意不按名字判**："名字在内置表里就算本机"在"下发那份按 rank 顶掉同名内置那份"（150 > 100）
+/// 这种真会发生的场合就会念出谎话 —— 内置点名表（`ui/agent_view_model.dart:_kAgentBuiltinManuals`）
+/// 管的是"卡上念哪个中文名"，那是另一个展示位的另一件事。判词见
+/// `test/agent_manual_card_status_truth_test.dart`（含那条同名顶掉的证伪）。
+///
+/// 三档全部落在 [agentStepTruthLabel] 的**既有六档**里，一个新字都不造：
+///  · 这一趟真出过网 ⇒ [AgentStepTruth.serverDone]（「服务器已回话」，也是唯一配亮成功态的一档）；
+///  · 没出网、正文是 APK 里带着的那一层（内置三份）⇒ [AgentStepTruth.localOnly]
+///    （「本机自带，没问过服务器」—— 被 `test/agent_offline_screen_test.dart:425-428` 钉着，
+///    为了"统一"把它改掉就是把真话改成了谎话）；
+///  · 没出网、正文却是下发/用户层（缓存命中、装配没给正文取用器）⇒ [AgentStepTruth.none]，
+///    也就是**不给状态字**：`ui/agent_step_tile.dart:281-283` 那句「宁可不给状态字，也不编一个
+///    「办好了」出来」就是这一档今天已有的语义。既不许演「服务器已回话」（这一趟没问过服务器），
+///    也不许说「本机自带」（下发正文不是本机自带的）—— 这一趟真知道的事实只有"没再取"这一条，
+///    卡片那侧由 `_kAgentManualDedupDetail`「这一趟没取新东西，照上文那份做」说出口。
+///
+/// [source] 为 `null`（防腐层在技能层里没查到这份手册的来路）时按内置那一档处理：
+/// 同一情形卡片文案念的是不带来路的含糊句，不会出现"服务端给的 + 本机自带"同屏。
+AgentStepTruth agentManualStepTruth({
+  required bool remoteFetched,
+  AgentSkillSource? source,
+}) {
+  if (remoteFetched) return AgentStepTruth.serverDone;
+  if (source == null || source == AgentSkillSource.builtin) return AgentStepTruth.localOnly;
+  return AgentStepTruth.none;
 }
 
 /// 离线时说的那张卡。

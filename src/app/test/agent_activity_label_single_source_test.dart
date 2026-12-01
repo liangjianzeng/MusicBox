@@ -275,9 +275,9 @@ const List<String> _moneyWords = ['钱', '积分', '额度', '价格', '费用',
 /// [buildTool] 必须是**真 builder**（真 `AgentTool`，不是手搓的一份），否则判词 C 就是在判我自己。
 ///
 /// [forkAllowed]：某条当年分叉出来的死字**允许**在哪些文件里还剩几处。缺省是"一处都不许留"。
-/// 今天只有一条例外：`memory.write` 的旧句「我记下了你的偏好」与 `memory_set` 那行同字，
-/// 而那 8 行"端上没有对应工具"的表项本轮**只判不动**（见汇报），所以允许它在那一个文件里
-/// 剩**恰好一处** —— 多一处（比如谁又把它引到别处去）就红。
+/// 今天**没有一条例外**：`memory.write` 那条原先允许在 `agent_view_model.dart` 剩一处
+/// （表里 `memory_set` 那行同字），那行已随"端侧没有对应工具 + 完成时口吻"的判词删掉
+/// （见下面 `判词 I/J/K` 那一组），豁免也就没有理由留着了。
 void _declareChannel({
   required String label,
   required String toolName,
@@ -393,14 +393,15 @@ void main() {
     label: 'memory.write',
     toolName: kMemoryWriteToolName,
     canonical: kMemoryWriteActivityLabel,
-    deadFork: '我记下了你的偏好', // 与表里 `memory_set` 那行同字 —— 那行本轮只判不动，见 forkAllowed
+    deadFork: '我记下了你的偏好', // 2026-12-02：`memory_set` 那行（端侧/服务端都没有这个工具，又是完成时口吻）已删，豁免随它一起收掉
     ownerFile: 'lib/features/agent/tools/memory_tools.dart',
     argsJson: '{"key":"tempo_pref","value":"偏好 92 bpm 左右"}',
     buildTool: () => buildMemoryWriteTool(memory: _FakeMemory()),
     // 「memory_set」是方案 v5.5.16 抄上游 TongYi-Lite 的名字，端侧/服务端都没有这个工具
-    // （`src/server` 0 命中，端侧走的是 `memory.write` / `memory.forget`）—— 那行是历史包袱，
-    // 本轮只判不动，故允许这一处；表里 `memory.write` 那一行必须改引用常量。
-    forkAllowed: const {'lib/features/agent/ui/agent_view_model.dart': 1},
+    // （`src/server` 0 命中，端侧走的是 `memory.write` / `memory.forget`）—— 那行 2026-12-02 已删：
+    // 它一辈子到不了屏幕，却带着一句完成时口吻的「我记下了你的偏好」，与 `memory.write`
+    // 的真句「我记下了这个偏好」只差两个字，正是判词 D 该抓的那句旧话。今天**一处都不许留**。
+    forkAllowed: const {},
   );
 
   _declareChannel(
@@ -502,4 +503,157 @@ void main() {
       }
     });
   });
+
+  // ─────────── 判词 I / J / K：把判词 D 的覆盖面从"四条通道"扩到**整张兜底表** ───────────
+  //
+  // 判词 D 一条只管**它自己那一条通道**（"当年分叉的那句只剩一处"），于是表里另外 16 行没人管：
+  // `2e989be` 那轮把四条通道并成了单一真源，却漏了 `memory_set` 那行 —— 端侧/服务端都没有这个
+  // 工具（`src/server` 全仓 0 命中），屏幕上永远走不到它，可它还站在一句完成时口吻的
+  // 「我记下了你的偏好」上，与 `memory.write` 的真句「我记下了这个偏好」只差两个字。
+  // 判词 D 抓不到它，因为它的四条通道里根本没有 `memory_set` 这一条。
+  //
+  // 这一组就是那条漏网的口子补成**通用**判词：
+  //  * **判词 I** —— 表里每个名字要么今天真在注册表里，要么逐行登记在册（带理由）的历史包袱；
+  //    悄悄多留一行死表 = 红。为什么死表行是错：屏幕读这张表只有一条通道
+  //    （`ui/agent_view_model.dart:1683` `agentHumanToolLabel(call.name)`，label 缺省时才走），
+  //    而 `call.name` 只可能来自注册表 —— 模型喊了一个注册表里没有的名字，引擎发的是
+  //    `AgentToolDeprecated`（"这条路现在走不通"，`agent_bootstrap.dart:643-650`），压根不查这张表。
+  //    所以这些句子对屏幕是**死字**：读代码的人以为它会念出来，它一辈子念不出来。
+  //  * **判词 J** —— 死表行不许与任何已注册工具的 `activityLabel` 相同/相近（相近 = 最长公共
+  //    子串 ≥ 4 个字）。只判**没有工具的那几行**：两条活通道彼此的句式本来就像
+  //    （`agent.ask_user`「我把要问你的事列成了选项」与 `music.propose_generate`
+  //    「我把这次要做的事列成清单了」共享「的事列成」四个字），拿相似度去判活行只会逼人造一句拗口的话。
+  //  * **判词 K** —— 死表行不许带完成时口吻（改好了 / 记下了 / 删掉了 / 准备把…做出来 …）：
+  //    今天没有这个工具 = 没有任何东西真办成过那件事，替它宣布"办好了"违反"票没确认前不许说办成了"
+  //    （CONTRACTS.md:828）。活行里 `memory.write` 的「我记下了这个偏好」不受这条约束 —— 它真有工具。
+  group('全局守卫 · 整张兜底表（死表行 / 与真句相近 / 完成时口吻）', () {
+    test('判词 I · 表里每个名字要么今天真有工具，要么逐行登记在册（不许悄悄多留一行死表）', () async {
+      final t = await _liveTable();
+      final dead = {for (final e in t.table.entries) if (!t.registered.contains(e.key)) e.key};
+      expect(dead, _historicalDeadRows.keys.toSet(),
+          reason: '端侧没有对应工具的表项必须逐行在册（每条都得写明"为什么还留着它"）—— '
+              '不在册的就是新长出来的死字，要么删掉，要么把工具真注册出来');
+      for (final e in _historicalDeadRows.entries) {
+        expect(e.value.trim().length, greaterThanOrEqualTo(10),
+            reason: '${e.key} 的豁免理由没写清，等于没登记');
+        // 在册的行也必须**真在表里**（谁把某行删了却忘了摘掉名单，同样要红）。
+        expect(t.table.containsKey(e.key), isTrue,
+            reason: '${e.key} 已经不在表里了，名单还留着它 = 守卫自己在攒陈账');
+      }
+    });
+
+    test('判词 J · 死表行不许与已注册工具的 activityLabel 相同/相近（一条通道一句话）', () async {
+      final t = await _liveTable();
+      final hits = <String>[];
+      t.table.forEach((name, sentence) {
+        if (t.registered.contains(name)) return; // 活表行由判词 H 逐字钉死
+        t.live.forEach((tool, label) {
+          if (sentence == label) {
+            hits.add('$name「$sentence」与 $tool 的真句一字不差');
+            return;
+          }
+          final seg = _lcs(sentence, label);
+          if (seg.length >= 4) {
+            hits.add('$name「$sentence」与 $tool「$label」只差几个字（公共片段「$seg」）');
+          }
+        });
+      });
+      expect(hits, isEmpty,
+          reason: '端侧没有工具的那几行，句子却与某条**活通道**的真句相近 —— 留着就是"屏幕念一句、'
+              '代码里写着另一句"里那句永远念不出来的死字，哪天真注册同名工具就劈成两套 '
+              '（判词 D 的同一味，覆盖面从四条通道扩到整张表）：$hits');
+    });
+
+    test('判词 K · 死表行不许带完成时口吻（今天没这个工具，就没人真办成过那件事）', () async {
+      final t = await _liveTable();
+      final hits = <String>[];
+      t.table.forEach((name, sentence) {
+        if (t.registered.contains(name)) return; // 真有工具的那行说的是真办成的事
+        final hit = _perfective.where((p) => p.hasMatch(sentence)).map((p) => p.pattern).toList();
+        if (hit.isEmpty) return;
+        hits.add('$name「$sentence」命中 ${hit.join('、')}');
+      });
+      expect(hits, isEmpty,
+          reason: '端侧/服务端都没有这些工具，屏幕上却会出现完成时的话 —— 票没确认前不许说办成了'
+              '（CONTRACTS.md:828），何况压根没这条路：$hits');
+    });
+  });
+}
+
+/// 端侧**没有对应工具**、今天仍留在兜底表里的那几行 —— 判词 I 的在册名单，逐行写明理由。
+/// 名单之外的这类行一律红（判词 I），它们各自还得过判词 J（不与真句相近）与判词 K（不许完成时）。
+const Map<String, String> _historicalDeadRows = <String, String>{
+  'music.set_card': '历史包袱：`music.set_card` 是**助手**侧的票面动作名（`features/assistant/assistant_models.dart:151`），'
+      '智能体这边没有这个工具；句子说的是"整理进卡"这一类动作，将来接票面通道时由那一刻的工具自带 activityLabel 顶掉它。',
+  'music.adjust_params': '同上：助手侧的票面动作名（`assistant_test.dart:146` 那种 `action`），端侧无工具；'
+      '`agent_ui_test.dart:80` 拿它当"一个没名字的工具调用"演不外泄内部名，走的是含糊兜底，不依赖这句。',
+  'music.memory': '历史包袱：偏好读取端侧走的是 `memory.write` / `memory.forget`，`music.memory` 这个名字'
+      '只在 `engine/agent_runner.dart:136` 的注释里当"注入段"提过；句子是读的口吻（不是办成），本轮留着。',
+  'memory_get': '同上：`memory_get` 是抄上游 TongYi-Lite 的名字，端侧无工具；读的口吻、不与任何真句相近，'
+      '将来真做偏好读取工具时由工具那句顶掉。',
+};
+
+/// 完成时口吻（2026-12-02 与 lead 对齐的那四条 + 同味儿的几句）。
+final List<RegExp> _perfective = <RegExp>[
+  RegExp(r'改好了'),
+  RegExp(r'记下了'),
+  RegExp(r'删掉了'),
+  RegExp(r'办好了'),
+  RegExp(r'完成了'),
+  RegExp(r'已经把'),
+  RegExp(r'已生成'),
+  RegExp(r'准备把.{0,12}做出来'),
+];
+
+/// 判词 I/J/K 共用的读数：**真装配**注册表里的每个工具（名字 + 它自带的 `activityLabel`）
+/// 加上从源码里数出来的兜底表。注册表只由真 `buildAgentEngine` 装配出来 —— 判词不自己造工具。
+Future<({Set<String> registered, Map<String, String> table, Map<String, String> live})>
+    _liveTable() async {
+  final h = _Harness(toolName: kLibrarySearchToolName, argsJson: '{"keyword":"夜"}');
+  addTearDown(h.dispose);
+  final tools = h.engine.registry.all;
+  expect(tools, isNotEmpty, reason: '前置：拿不到注册表，这三条判词就全是空转');
+  final live = <String, String>{for (final t in tools) t.name: t.activityLabel};
+  return (registered: live.keys.toSet(), table: _fallbackTable(), live: live);
+}
+
+/// 兜底表本体（从源码里数，不走 API：这样"谁把表拆成两份、谁在别处另写一张"也照样判得到）。
+Map<String, String> _fallbackTable() {
+  final f = File('lib/features/agent/ui/agent_view_model.dart');
+  expect(f.existsSync(), isTrue, reason: '兜底表源码找不到：${f.absolute.path}');
+  final body = _stripComments(f.readAsStringSync());
+  final at = body.indexOf('String agentHumanToolLabel');
+  expect(at, greaterThan(0), reason: '找不到 `agentHumanToolLabel`，判词 I/J/K 就成了空转');
+  final tail = body.substring(at);
+  final open = tail.indexOf('<String, String>{');
+  expect(open, greaterThan(0),
+      reason: '兜底表不再是 `<String, String>{` 那份字面量 —— 表换了写法，这三条判词得跟着换，别让它哑掉');
+  final close = tail.indexOf('};', open);
+  expect(close, greaterThan(open), reason: '兜底表没闭合，解析不下去了');
+  final out = <String, String>{};
+  for (final m in RegExp(r"'([A-Za-z0-9_.]+)'\s*:\s*'([^']*)'")
+      .allMatches(tail.substring(open, close))) {
+    out[m.group(1)!] = m.group(2)!;
+  }
+  expect(out.length, greaterThanOrEqualTo(10),
+      reason: '只数出 ${out.length} 行，兜底表显然不止这些 —— 解析器失效了，判词会假绿');
+  return out;
+}
+
+/// 两句话的最长公共**连续**片段（判"相近"用；句子都只有十几个字，直接 O(n·m)）。
+String _lcs(String a, String b) {
+  if (a.isEmpty || b.isEmpty) return '';
+  var best = 0, bestEnd = 0;
+  final dp = List.generate(a.length + 1, (_) => List<int>.filled(b.length + 1, 0));
+  for (var i = 1; i <= a.length; i++) {
+    for (var j = 1; j <= b.length; j++) {
+      if (a[i - 1] != b[j - 1]) continue;
+      dp[i][j] = dp[i - 1][j - 1] + 1;
+      if (dp[i][j] > best) {
+        best = dp[i][j];
+        bestEnd = i;
+      }
+    }
+  }
+  return a.substring(bestEnd - best, bestEnd);
 }

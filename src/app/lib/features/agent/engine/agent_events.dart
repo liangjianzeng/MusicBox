@@ -272,14 +272,26 @@ final class AgentConvergenceInjected extends AgentEvent {
 
 /// 技能装载结果（首次装载 / 同会话去重命中）。
 final class AgentSkillLoaded extends AgentEvent {
-  const AgentSkillLoaded({required this.skillName, required this.deduped})
-      : super(userLabel: '这套做法我已经记着了');
+  const AgentSkillLoaded({
+    required this.skillName,
+    required this.deduped,
+    this.remote = false,
+  }) : super(userLabel: '这套做法我已经记着了');
 
   @override
   String get kind => 'skill/loaded';
 
   final String skillName;
   final bool deduped;
+
+  /// 这一趟**真的**为这份手册打过 `GET /v1/agent/skills/:name` 并取回了正文。
+  ///
+  /// 它是界面那张「翻出一份做法」的卡右侧状态字的**唯一凭据**：内置那三份走本机台账（false），
+  /// 下发那份第一次装载走网络（true），下发那份命中缓存/回填（false）。
+  /// 事实来自工具那一趟（`tools/load_skill_tool.dart` 从 `SkillProvider.skillTextOutcome`
+  /// 拿到的分支结论，经 `ToolResult.data['remote']` 到这里），**不许**由上层按名字反推。
+  /// 缺省 `false`：拿不准就按"没出网"算（与 `agentToolIsServerBacked` 的"缺省要自证"同一方向）。
+  final bool remote;
 }
 
 /// 回合结束。
