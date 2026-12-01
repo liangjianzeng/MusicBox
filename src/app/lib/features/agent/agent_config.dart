@@ -325,6 +325,13 @@ class AgentEngine {
   ///
   /// 返回是否取到；取不到时保持内置集，[SkillProvider.remoteReachable] 置 false，
   /// 目录会显式说明「这是本机已有版本」—— 不拿旧配方冒充最新（方案 §4.2）。
+  ///
+  /// ⚠️ **这个方法曾有整整一天全仓零调用方**（2026-11-30 查实）：`buildAgentEngine` 只把
+  /// [AgentEngineConfig] 与 `skillSource` 递进来、从此没人拉目录，于是模型每回合只见
+  /// APK 内置那几条（`builtin_skills.dart` 的 `kBuiltinSkills`），服务端下发的技能一条都进不来。
+  /// 现在的唯一调用方是 `skills/agent_skills_refresh.dart` 的 `AgentSkillsRefresher`
+  /// （由 `AgentBridgeSession` 在回合开头驱动：幂等、失败可重试、离线不炸）。
+  /// 别在这里再加第二个调用点 —— 拉取策略（等不等、重试几次）只该有一个地方说得上话。
   Future<bool> refreshSkills(RemoteSkillSource source) async {
     final list = await source.fetchCatalog();
     final ok = skills.mergeRemote(list);
@@ -471,7 +478,14 @@ AgentEngine buildAgentEngine({
     systemPrompt: systemPrompt,
     personaText: persona,
     memoryText: memory,
+    // 快照留作兜底（老调用方与测试仍按字符串传那份），真值走下面这个活取出口。
     skillsCatalogText: config.skillsEnabled ? skills.catalogText() : null,
+    // **每步现取**（2026-12-01）：`refreshSkills()` 在会话中途把服务端那一层合并进来之后，
+    // 下一步的目录里就得有它。以前这里只递一个字符串，等于把目录冻在装配那一刻 ——
+    // 「没人调 refreshSkills」+「调了也看不见」两条叠在一起，rank 150 那条下发通道才哑了这么久。
+    // 封顶形态（skillsEnabled=false）恒给 null：一个字节都不许进 prompt（验收 ⑨ 的判据）。
+    skillsCatalogProvider:
+        config.skillsEnabled ? () => skills.catalogText() : null,
   );
 
   return AgentEngine(

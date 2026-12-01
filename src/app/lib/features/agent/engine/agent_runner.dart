@@ -98,6 +98,7 @@ class AgentRunner {
     this.modelKey,
     this.systemPrompt,
     this.skillsCatalogText,
+    this.skillsCatalogProvider,
     this.memoryText,
     this.personaText,
     this.skillLedger,
@@ -120,7 +121,17 @@ class AgentRunner {
   final String? systemPrompt;
 
   /// 技能目录（每回合常驻的一行短句集，方案 §4.1）。
+  ///
+  /// ⚠️ 这是**装配那一刻的快照**，只当兜底：装配之后才合并进来的服务端技能（rank 150 下发层）
+  /// 不会出现在这里。能给 [skillsCatalogProvider] 就给，别拿这一份当真值 —— 当年
+  /// `refreshSkills()` 全仓没人调 + 这一份又是冻结字符串，两件事叠在一起，
+  /// 服务端下发那条通道从接上那天起就没生效过（模型永远只见 APK 内置那几条）。
   final String? skillsCatalogText;
+
+  /// 技能目录的**活取**出口（2026-12-01 补的这条链）。每步现取一次，于是
+  /// 「服务端下发的技能合并进来」这件事会在**下一步**立刻反映到模型看见的目录里，
+  /// 而不是等下一次冷启动。null = 沿用 [skillsCatalogText] 那份快照（老调用方与测试的形状）。
+  final String? Function()? skillsCatalogProvider;
 
   /// `music.memory` 注入段（方案 §4.7 缺口 B：置于纪律之前，且不得覆盖纪律）。
   final String? memoryText;
@@ -249,7 +260,8 @@ class AgentRunner {
           base: systemPrompt ?? this.systemPrompt,
           persona: personaText,
           memory: memoryTextOverride ?? memoryText,
-          skillsCatalog: skillsCatalogText,
+          // 活取优先：装配之后合并进来的服务端技能要能在下一步进目录（见 skillsCatalogProvider）。
+          skillsCatalog: skillsCatalogProvider?.call() ?? skillsCatalogText,
           extra: cfg.systemNotes,
         );
 

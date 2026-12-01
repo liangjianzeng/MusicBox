@@ -103,6 +103,26 @@ else
   printf '%s\n' "$out" | sed 's/^/  /'; FAILS=$((FAILS + 1))
 fi
 
+# —— 3.6 能力清单机检（2026-12-01，老板：「打包的版本太乱了，智能体、复刻的能力为什么经常打包还会经常丢」）——
+# 只核**构建输入**：档位注册表 / 工具常量与装配调用点 / 内置技能清单 / `refreshSkills()` 有没有人调。
+# 产物那一半由唯一构建入口在打包那一刻自己核（`agent_build.sh` 调 `mb_capability_verify --apk/--sidecar/--ledger`），
+# 这里不吃产物，免得"上一轮的包"把主干闸门染红逼人绕开闸门。
+# 期望表 scripts/capability_expected.json 决定"这条线该带什么"—— 它把"本来就没有"与"掉了"分开判。
+step "3.6/5 能力清单机检（档位 / 必需工具 / skills 注入数 / refreshSkills 有没有人调）"
+if out=$(node scripts/verify_capability_manifest.mjs --no-artifact 2>&1); then
+  printf '%s\n' "$out" | sed 's/^/  /'
+else
+  printf '%s\n' "$out" | sed 's/^/  /'
+  bad "能力清单机检红（上面是原文）：缺档位 / 缺必需工具 / skills 注入为 0 / 下发没人拉 —— 禁止入仓"
+fi
+# 判定器自己会不会假绿：喂一份"能力残缺"的清单，它必须报红（机检失去牙齿比没有机检更坏）。
+if out=$(node scripts/verify_capability_manifest.mjs --self-test 2>&1); then
+  printf '%s\n' "$out" | sed 's/^/  /'
+else
+  printf '%s\n' "$out" | sed 's/^/  /'
+  bad "能力清单判定器自检失效：残缺清单没被它报红 —— 判定器本身坏了，它的绿不算绿"
+fi
+
 # —— 4. 起服冒烟：真的把 server 拉起来，/healthz 必须 200（挡住 require 期崩溃）——
 step "4/5 起服冒烟（: $PORT）"
 mkdir -p "$VARROOT"

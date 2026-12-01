@@ -1,0 +1,59 @@
+{
+  "$schema_note": "capability_expected.json —— 机检 scripts/verify_capability_manifest.mjs 的**期望表**（2026-12-01）。JSON 没有注释，所以每条理由都写成 $comment 字段，机检会原样打印。",
+  "$why": [
+    "为什么需要一张显式期望表：一条线**本来就没有**复刻档，与复刻档**掉了**，机检看到的原始现象是同一个（清单里没有它）。",
+    "没有这张表，机检只能二选一：把前者也报红（逼人绕开闸门，闸门就废了），或把后者也放过去（等于没检查）。",
+    "所以每条线该带什么必须写在这里，且**改动必须写清为什么**：表是机检的唯一依据，表说谎 = 闸门说谎。"
+  ],
+  "$values": {
+    "tiers.*": "required=这颗包必须编进这条能力，缺 ⇒ 红；absent=这条线按产品决定**本来就不带**，清单里没有 ⇒ 绿（与'掉了'区分开的就是这一档），但**构建输入里却有 ⇒ 红**（表与现实对不上，要么改表写原因、要么摘掉）；optional=带不带都不拦（只报一行）。",
+    "requiredTools": "工具名必须能在 lib/features/agent/tools/*.dart 里找到注册它的 builder，**且装配侧有调用点**。只在文件里定义、没人调用 ⇒ 注册表里不存在 ⇒ 红（屏幕上那条路点下去什么都不会发生）。",
+    "minSkillsInjected": "模型每回合**保证**能看见的技能条数下限（= APK 内置集，服务端下发是增强）。填 0 等于放弃这条机检，改之前请写清为什么。",
+    "requireServerSkillMerge": "true ⇒ `refreshSkills()` 必须有调用方。它是 2026-12-01 查实的那条**真丢**：全仓零调用方 ⇒ 服务端 rank 150 那条下发通道哑了一整天，模型永远只见 APK 内置那几条。",
+    "requireLiveSkillsCatalog": "true ⇒ 技能目录必须**每步现取**进 prompt。只调 refreshSkills 而目录仍冻在装配那一刻的字符串里，就是'修了但看不见'。"
+  },
+  "$default_note": "default 是给没在本表登记过的线兜底的：新加一条线（新包名后缀）会拿到这份并收到一行提示。这不是'免检'，是让新线第一次构建就被提醒来登记自己该带什么。",
+  "default": {
+    "$comment": "未登记的线一律按这份判。智能体与复刻两档都是编译进 App 的能力（灰度只在服务端那侧决定给不给这个用户看），所以**构建产物里缺任何一档都是掉了，不是本来就没有**。",
+    "tiers": { "agentTier": "required", "replicaTier": "required" },
+    "requiredTools": ["knowledge.web_search", "agent.ask_user", "music.propose_generate"],
+    "minSkillsInjected": 3,
+    "requireServerSkillMerge": true,
+    "requireLiveSkillsCatalog": true
+  },
+  "lines": {
+    "com.musicbox.musicbox.agent": {
+      "$comment": "智能体线验证包（唯一入口 scripts/agent_build.sh，缺省 MB_APP_ID_SUFFIX=.agent，永久固定）。这条线存在的理由就是验智能体与复刻两条能力：老板报的'智能体、复刻的能力经常打包还会丢'在这里必须一构建就机检得出来，两档都 required，缺哪一档红哪一档。",
+      "tiers": { "agentTier": "required", "replicaTier": "required" },
+      "requiredTools": [
+        "knowledge.web_search",
+        "agent.ask_user",
+        "music.propose_generate"
+      ],
+      "$requiredTools_why": "三把把手各管一条会在屏幕上'看起来还在、点下去没反应'的路：出网检索（2026-11-30 那条假开关）、问用户（真机上模型喊 ask_user 而界面没卡）、出歌的确认票（模型回'等服务端出票'而票永远不来）。它们都是**按条件挂载**的（开关/封顶形态/灰度），所以这里判的是'装配侧有没有这条挂载路径'，不是'此刻有没有挂在注册表上'—— 此刻的实况由屏幕上那一格（我的 → 能力自检）回答。",
+      "minSkillsInjected": 3,
+      "$minSkills_why": "3 = 今天量到的 APK 内置集条数（interview-opening / genre-recipe / voice-casting）。它是服务端没下发时的**下限**；往上加内置技能不必改这张表（判的是 >=），往下掉才需要解释。",
+      "requireServerSkillMerge": true,
+      "requireLiveSkillsCatalog": true
+    },
+    "com.musicbox.musicbox.e2e": {
+      "$comment": "设备冒烟线（scripts/mv_device_smoke.sh 认的包名，2026-12-01 09:52 那轮 ledger 里的 com.musicbox.musicbox.e2e）。它跑的是完整 App（MV 那条流程也走同一份 Dart 源），两档同样是编译进去的 —— 所以这里同样 required：档位掉了，smoke 会以'找不到入口'那种更难查的形状失败，宁可在构建那一刻报红。",
+      "tiers": { "agentTier": "required", "replicaTier": "required" },
+      "requiredTools": ["knowledge.web_search", "agent.ask_user", "music.propose_generate"],
+      "minSkillsInjected": 3,
+      "requireServerSkillMerge": true,
+      "requireLiveSkillsCatalog": true
+    },
+    "com.musicbox.musicbox.mi13": {
+      "$comment": "小米13 上那条端侧搜索验证线（.mi13 是 build.gradle 保留的例外逃生口，用来跟别人密钥签的包并排）。它额外要求 knowledge.web_search 必须在装配路径里 —— 那条线验的就是这把把手，把手不在 = 验了个寂寞。",
+      "tiers": { "agentTier": "required", "replicaTier": "required" },
+      "requiredTools": ["knowledge.web_search", "agent.ask_user", "music.propose_generate"],
+      "minSkillsInjected": 3,
+      "requireServerSkillMerge": true,
+      "requireLiveSkillsCatalog": true
+    }
+  },
+  "$absent_example": {
+    "$comment": "absent 的正确用法（今天没有任何一条线用得上，写在这里是为了不让下一个人拿它当逃生口）：只有当某条线**由产品决定不带**这一档时才写 absent，并在 $comment 里写清是谁拍的板、为什么。例：将来出一条'只装三档创作、不带复刻'的裁剪线，就把它的 tiers.replicaTier 写成 absent。注意 absent 不是'这条线今天恰好没带'的意思 —— 那种情况写 required，让它红。"
+  }
+}

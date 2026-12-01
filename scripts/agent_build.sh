@@ -23,6 +23,15 @@
 #     package/versionName + sidecar + ledger 判归属，无论我们的还是陌生的，一律 `mv` 进
 #     `build/app/outputs/flutter-apk/quarantine/<时间戳>-<sha8>-<包名>-<tag>-<原名>` 留证据并打印"我移走了谁的什么"。
 #
+# ── 2026-12-01 洞 3（「智能体、复刻的能力为什么经常打包还会经常丢」）──
+#   前五项自证只回答"这颗是我编的、没被换过"，答不出"带了什么能力"。于是 sidecar 多一项 **capability**：
+#   由 `scripts/verify_capability_manifest.mjs --emit` 从**构建输入**（Dart 源里的档位注册表 / 工具常量 /
+#   装配调用点 / 内置技能清单）算出，**不读 UI 展示** —— 今天那条假开关（屏幕说有、端上没读）就是反面教材。
+#   构建完立刻机检：清单缺档位、缺必需工具、skills 注入为 0、versionName 不合身份形状、
+#   versionCode 不比 ledger 上一轮大 ⇒ **非零退出**，此时 ON_TRAP 还开着 ⇒ cleanup_on_failure 把产物 **mv 进 quarantine**
+#   （半成品留在共用产物路径上比构建失败更危险：它看起来像成功）。
+#   顺带堵住"裸 flutter build 绕过入口"：那颗包没有 capability 块，归属判定直接判 foreign（移开，不删）。
+#
 # 用法：
 #   bash scripts/agent_build.sh [额外的 flutter build 参数…]        # 构建 + 硬校验 + 出自证
 #   bash scripts/agent_build.sh --check [apk]                      # 只读校验（不构建/不移/不删/不装），供任何一条线自查
@@ -37,7 +46,8 @@
 #   MB_NO_MONOTONIC_CODE=1                    逃生口：本轮不动 versionCode（回到 pubspec 的 flutter.versionCode）
 #   FLUTTER=/path/to/flutter   MB_AAPT=/path/to/aapt   MB_ADB=/path/to/adb   MB_TZ=Asia/Shanghai
 #   MB_ALLOW_NO_AAPT=1                        明知没 aapt 还要出包（sidecar 会标 unattested，装包侧应当拒装）
-#   MB_ALLOW_FRESH_INSTALL=1                  明知设备上没装过本包还要装（MIUI 全新安装是那条会毁数据的危险路）
+#   MB_ALLOW_NO_CAPABILITY=1                  明知算不出/不要能力清单还要出包（sidecar 不带 capability，--check 与装包侧会按陌生产物处置）
+#   MB_NO_CAPABILITY_VERIFY=1                 跳过能力清单机检（只留给排障；闸门脚本 verify.sh 不吃这个口子）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -199,10 +209,29 @@ run_check() {
     fi
     local ssha; ssha="$(mb_sidecar_get "$sc" sha256 || true)"
     [ "${MB_OWN_SHA:-}" = "$ssha" ] || { log "✗ sidecar.sha256($ssha) != 实测(${MB_OWN_SHA:-}) —— **内容被换过**，这颗不许装"; rc=1; }
-    [ -n "$(mb_sidecar_get "$sc" gitHead || true)" ] || { log "✗ sidecar 缺 gitHead（五项必备：sha256/versionName/package/mtime/gitHead）"; rc=1; }
+    [ -n "$(mb_sidecar_get "$sc" gitHead || true)" ] || { log "✗ sidecar 缺 gitHead（六项必备：sha256/versionName/package/mtime/gitHead/capability）"; rc=1; }
+    # 能力自证块：老板那条「能力为什么经常打包还会丢」在 --check 这一侧也要查得到，
+    # 否则"别人手搓一份 sidecar"或"裸 flutter build 之后补个 json"就能混过归属判定。
+    if ! mb_sidecar_has_field "$sc" capability; then
+      log "✗ sidecar 缺 capability 块 —— 这颗包证明不了自己带了智能体/复刻/那几把工具，按陌生产物处置（移开留证，不删）"
+      rc=1
+    else
+      log "  capability  : 有（下面跑机检逐项对）"
+    fi
   else
     log "  sidecar     : 无（${sc:-?}）—— 没有自证的包一律按陌生产物处置"
     [ "$MB_OWN_VERDICT" = "ours" ] && rc=1
+  fi
+  # 机检能力清单（有 node 才跑；没 node 只提示，不算通过 —— "只是没查"不等于"查过是绿的"）。
+  if [ -f "$sc" ]; then
+    local crc=0
+    mb_capability_verify "$target" "$EXPECTED_PACKAGE" "$sc" "$LEDGER" || crc=$?
+    if [ "$crc" = 127 ]; then
+      log "! 没有 node，能力清单没查过 —— 这一项是【未验】，不是通过"
+    elif [ "$crc" != 0 ]; then
+      log "✗ 能力清单机检不过（rc=$crc）：这一轮不许上岗"
+      rc=1
+    fi
   fi
   if [ "$rc" = 0 ]; then
     log "✓ 校验通过：包体实况 == sidecar == ledger，可以按 --install 装（装完还要回读 dumpsys）"
@@ -405,18 +434,60 @@ if [ -n "${MB_VERSION_CODE:-}" ] && ! grep -qE "^${MB_VERSION_CODE}\|${MB_BUILD_
   die "ledger 里找不到「$MB_VERSION_CODE|$MB_BUILD_ID」这一行 —— 号与串没有一起登记，本轮不可信" 1
 fi
 
-# ── 产物自证 sidecar（五项必备：sha256 / versionName / package / mtime / gitHead）──
+# ── 产物自证 sidecar（六项必备：sha256 / versionName / package / mtime / gitHead / capability）──
+# capability 这一项是 2026-12-01 加的（老板：「智能体、复刻的能力为什么经常打包还会经常丢」）。
+# 它由 `scripts/verify_capability_manifest.mjs --emit` 从**构建输入**（Dart 源里的注册表 / 工具常量 /
+# 装配调用点）算出来，**不读任何 UI 展示用的东西** —— 屏幕上写着有、端上没读，那种假开关就是这么来的。
 export MB_SC_SHA="$NEW_SHA" MB_SC_PACKAGE="$MB_BADGE_PACKAGE" MB_SC_VERSION_NAME="$MB_BADGE_VERSION_NAME"
 export MB_SC_VERSION_CODE="${MB_BADGE_VERSION_CODE:-0}" MB_SC_GIT_HEAD="${GIT_HEAD:-unknown}" MB_SC_DIRTY="${GIT_DIRTY:-}"
 export MB_SC_EPOCH_MINUTE="${MB_VERSION_CODE:-0}" MB_SC_BUILT_AT="$BUILD_STARTED"
 export MB_SC_BUILDER="scripts/agent_build.sh $SCRIPT_VERSION" MB_SC_SUFFIX="$SUFFIX"
 export MB_SC_ARGS="${FLUTTER_ARGS[*]:-}${MB_BASE_URL:+ MB_BASE_URL=$MB_BASE_URL}"
+
+# ① 算能力清单（构建输入侧真值）→ 写进 sidecar
+if ! MB_SC_CAPABILITY_JSON="$(mb_capability_emit)"; then
+  if [ "${MB_ALLOW_NO_CAPABILITY:-0}" = "1" ]; then
+    log "⚠ 没有 node / 算不出能力清单，且 MB_ALLOW_NO_CAPABILITY=1 —— 本轮 sidecar 不带 capability，"
+    log "  这颗包**无法自证能力**，--check 与装包侧会按陌生产物处置（移进 quarantine，不删）。"
+    MB_SC_CAPABILITY_JSON=""
+  else
+    die "算不出能力清单（node 不在，或 scripts/verify_capability_manifest.mjs 报错）。能力自证是本轮闸门的一部分，" \
+        "确认知道自己在干什么才用 MB_ALLOW_NO_CAPABILITY=1 跳过。" 2
+  fi
+fi
+export MB_SC_CAPABILITY_JSON
+CAP_SUMMARY="$(printf '%s' "$MB_SC_CAPABILITY_JSON" | (command -v python3 >/dev/null 2>&1 && python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+t=d.get("tools",[])
+mounted=[x["name"] for x in t if x.get("mounted")]
+s=d.get("skills",{})
+print("档位 智能体=%s 复刻=%s ｜ 工具 %s 把（含 %s）｜ skills 注入下限 %s（内置 %s，下发有人拉=%s）" % (
+  d.get("agentTier",{}).get("assembled") and d.get("agentTier",{}).get("wiredIntoApp"),
+  d.get("replicaTier",{}).get("present"),
+  len(mounted),
+  ", ".join(n for n in ("knowledge.web_search","agent.ask_user","music.propose_generate") if n in mounted) or "无必需项",
+  s.get("injectedMin"), s.get("builtinCount"), s.get("serverMerge",{}).get("wired")))
+' || echo '(没 python3，看 sidecar)') || true)"
+log "· 能力清单（从构建输入算）：${CAP_SUMMARY}"
+
 SIDECAR="$(mb_write_sidecar "$APK")" || die "sidecar 写不出来" 1
 [ -n "${MB_VERSION_CODE:-}" ] && mb_ledger_seal "$LEDGER" "$MB_VERSION_CODE" "$MB_BUILD_ID" "$GIT_SHORT" "$NEW_SHA" "$EXPECTED_PACKAGE"
 
 # 写完立刻回读一遍自证（写完就错，比不写还坏）
 [ "$(mb_sidecar_get "$SIDECAR" sha256)" = "$NEW_SHA" ] || die "sidecar 回读的 sha256 对不上，sidecar 本身不可信" 1
 [ "$(mb_sidecar_get "$SIDECAR" versionName)" = "$MB_BADGE_VERSION_NAME" ] || die "sidecar 回读的 versionName 对不上" 1
+if [ -n "$MB_SC_CAPABILITY_JSON" ]; then
+  mb_sidecar_has_field "$SIDECAR" capability || die "sidecar 回读不到 capability 块 —— 能力无从自证的包不许上岗" 1
+  # ② 机检"能力齐不齐"：清单缺档位 / 缺必需工具 / skills 注入为 0 / versionName 不合形状 /
+  #    versionCode 不比 ledger 上一轮大 / 包体 sha 与 sidecar 不符 ⇒ 非零。
+  #    **故意放在 ON_TRAP 还没关之前**：非零退出会触发 cleanup_on_failure 把这颗产物**移开**（mv 进
+  #    quarantine，永不 rm）—— 半成品留在共用产物路径上，比构建失败危险得多（它看起来像成功）。
+  if ! mb_capability_verify "$APK" "$EXPECTED_PACKAGE" "$SIDECAR" "$LEDGER"; then
+    die "能力清单机检没过（上面是红字原文）—— 本轮产物已随非零退出被移进 quarantine，不许往设备上装" 1
+  fi
+  log "· 能力清单机检：通过（档位 / 必需工具 / skills 注入数 / 身份单调性 / sidecar↔构建输入 全对得上）"
+fi
 
 ON_TRAP=0
 mb_unlock || true
@@ -430,7 +501,7 @@ log "  gitHead      ${GIT_HEAD:-unknown}$( [ -n "${GIT_DIRTY:-}" ] && [ "${GIT_D
 log "  sidecar      $SIDECAR"
 log "  身份恒等式    versionCode*60 == epoch(versionName 的 12 位戳, $MB_TZ) ；--check 会验它"
 log ""
-log "  下游装包前自证核验（**别看文件名，按 sidecar 五项核**）："
+log "  下游装包前自证核验（**别看文件名，按 sidecar 六项核：sha256/versionName/package/mtime/gitHead/capability**）："
 log "    bash scripts/mb_apk_identity.sh verify '$APK' '$EXPECTED_PACKAGE' '$LEDGER'"
 log "  装（回读双确认，adb 的 Success 不算数）："
 log "    bash scripts/agent_build.sh --verify --install <adb目标>   # 或直接：adb -s <目标> install -r '$APK' 然后回读 dumpsys"

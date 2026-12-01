@@ -36,6 +36,7 @@ import 'engine/agent_registry.dart';
 import 'engine/agent_runner.dart' show AgentRunner;
 import 'engine/agent_tool.dart' show AgentTool;
 import 'engine/agent_transport.dart';
+import 'skills/agent_skills_refresh.dart';
 import 'skills/remote_skill_source.dart';
 import 'tools/ask_tools.dart';
 import 'tools/knowledge_web_search_tool.dart';
@@ -235,6 +236,11 @@ AgentSession buildCocreateSession(
     return inner is Map ? Map<String, dynamic>.from(inner) : r;
   }
 
+  // 技能投递层（rank 150）。**提到外面**是因为它有两个消费者：
+  //  · 装配（`skillSource:` → 只管**正文**按需取，`load_skill` 命中才打网络）；
+  //  · 会话回合开头的**目录**拉取（`AgentSkillsRefresher`，2026-12-01 补的那条断链 ——
+  //    以前这里只递正文出口，目录那一半全仓没人拉过，模型于是永远只见 APK 内置那几条）。
+  final skillSource = RemoteSkillSource(get: get);
   final engine = buildAgentEngine(
     // LLM 这一路：整段出口 + 流式出口都给，失败换成带码的引擎异常（见 _withLlmErrorMapping）。
     transport: buildAgentTransport(
@@ -243,7 +249,7 @@ AgentSession buildCocreateSession(
     ),
     config: config.withWebSearch(webOn),
     // 技能：目录 + 正文都走服务端投递层（rank 150，改正文不必发版，§4.7 / v5.5.12）
-    skillSource: RemoteSkillSource(get: get),
+    skillSource: skillSource,
     // 检索：服务端唯一通道，App 不直连外部引擎（v5.5.4）。
     // **按开关注入**（2026-11-30）：关着时连网关都不递进去，`buildAgentEngine` 那道
     // `if (config.webSearchEnabled && webSearch != null)` 于是两道都不成立，还会把别人
@@ -287,6 +293,11 @@ AgentSession buildCocreateSession(
     tickets: tickets,
     // 联网检索的挂载器：会话每回合开头按「用户开关 ∧ 服务端运营位」**现取重估**。
     webSearch: webMount,
+    // 技能目录的拉取器：会话每回合开头幂等拉一次（封顶形态压根不注入目录 ⇒ 不给，
+    // 省掉一次没有任何人会用到的网络请求）。
+    skills: engine.config.skillsEnabled
+        ? AgentSkillsRefresher(engine: engine, source: skillSource)
+        : null,
     // 交给界面把派出去的每一批盯到真终态（判据与文案全在 `ui/agent_view_model.dart`，
     // 这里只提供读数 —— 屏幕不许自己判 ok，也不许自己拼进度）。
     jobWatch: (jobId) async {
@@ -395,6 +406,7 @@ class AgentBridgeSession
     this.tickets,
     this.jobWatch,
     this.webSearch,
+    this.skills,
   }) {
     // 订阅只开一次：重复订阅会让同一步在界面上出现两遍（重复出卡那一类 bug 的根）。
     _sub = events.listen(_forward);
@@ -408,6 +420,14 @@ class AgentBridgeSession
 
   /// 联网检索挂载器（null = 这个会话根本不提供这把能力，永远不挂）。
   final AgentWebSearchMount? webSearch;
+
+  /// 服务端技能目录的拉取器（null = 这个会话不注入技能目录，压根不该打那条路）。
+  ///
+  /// 为什么挂在这儿而不是装配函数里 fire-and-forget：装配那一刻（`main.dart` 起 App）
+  /// 往往还没有 token，目录请求要么 401 要么白打；而**用户开口说的第一句话**才是这条会话
+  /// 真正开始的地方。与 [_syncWebSearchTool] 同一个位置、同一个理由 —— 能力清单必须在
+  /// 模型第一次看见它之前对齐，差一回合就是"服务端明明下发了，模型却说要什么没有"。
+  final AgentSkillsRefresher? skills;
 
   /// 出票通道。null = 这个会话**没有**开工的能力（灰度未接线，或测试里只看对话）。
   /// 缺它时工具如实回「没有交上去」，界面上也不会出现一颗点了没反应的票面按钮。
@@ -502,6 +522,17 @@ class AgentBridgeSession
   /// 根本没有它，于是既不会调它，也不会出现"调了才发现没开"。
   void _syncWebSearchTool() {
     webSearch?.sync(engine.registry, capped: engine.config.isCapped);
+  }
+
+  /// 每回合开头把「服务端技能目录」这一层对齐一次（幂等：拉成功过就一次都不再打）。
+  ///
+  /// 只在**首回合**等它（[AgentSkillsRefresher.firstTurnBudget] 之内），其余回合放后台跑：
+  /// 用户那句话比目录重要，但第一句话值得为它等一小会儿 —— 那是模型第一次看见能力清单的地方。
+  /// 拉不到不许吵用户：目录自己会写明「最新配方此刻没取到，以下是设备里已有的版本」。
+  Future<void> _syncSkillsCatalog() async {
+    final s = skills;
+    if (s == null) return;
+    await s.ensureLoaded(wait: _turn == 0 ? s.firstTurnBudget : null);
   }
 
   /// 引擎问的题 → 界面的可点选题卡。
@@ -661,6 +692,11 @@ class AgentBridgeSession
     // 放在这一行而不是别处：这是本轮模型第一次看见能力清单的地方，清单必须与屏幕上
     // 那颗开关此刻的位置一致 —— 差一回合就是"关了还查"，那一回合的锅没人担得起。
     _syncWebSearchTool();
+    // 同一时刻对齐的第二样：服务端下发的技能目录（rank 150 下发层）。
+    // 与联网检索并排放在出网之前，是因为两者都是"模型这一轮看见的能力清单"的一部分 ——
+    // 清单在请求发出之后才对齐，等于让模型带着过期的能力清单答一句话（那条下发通道
+    // 哑了一整天，就是因为它既没人拉、拉了也进不了已经冻结的目录字符串）。
+    await _syncSkillsCatalog();
     // 连通性证据**逐轮重估**：上一轮连上过不能替这一轮背书，否则断网之后旧绿卡会一直绿着。
     _remoteReached = false;
     _lastToolCallId = null;

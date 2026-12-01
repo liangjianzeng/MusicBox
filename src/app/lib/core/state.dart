@@ -90,7 +90,21 @@ class RemoteConfig {
 
   /// 功能开关（服务端已按用户灰度判定，客户端只读结果）
   Map get _features => (data['features'] as Map?) ?? const {};
-  bool featureOn(String key) => _features[key] == true;
+
+  /// 开关的**三态**读数（2026-12-01，能力自检格要的正是这三态）：
+  /// `true` = 服务端明说开；`false` = 服务端明说关（运营位关着）；
+  /// `null` = **没有这一份依据**（`/v1/app/config` 还没回来，或这个服务端压根没下这一位）。
+  ///
+  /// 为什么非要把第三种分出来：今天把「没拿到」显示成了「关」，于是屏幕上那句"没开"
+  /// 撒了两次谎 —— 装配侧那是**没依据所以 fail-closed**，运营侧那是**有依据说关**。
+  /// 装配照旧按关处理（没有依据说能，就不许按能装配），但**屏幕必须说得清是哪一种**。
+  bool? featureState(String key) {
+    final f = data['features'];
+    if (f is! Map || !f.containsKey(key)) return null;
+    return f[key] == true;
+  }
+
+  bool featureOn(String key) => featureState(key) == true;
   bool get mvEnabled => featureOn('mv');
   bool get dspEnabled => _features.containsKey('dsp') ? featureOn('dsp') : true;
   bool get personaEnabled =>

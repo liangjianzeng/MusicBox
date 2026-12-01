@@ -1,0 +1,755 @@
+#!/usr/bin/env node
+// ─────────────────────────────────────────────────────────────────────────────
+// scripts/verify_capability_manifest.mjs —— 「这颗包到底带没带这些能力」的机检（2026-12-01）
+//
+// 老板原话：「打包的版本太乱了，智能体、复刻的能力为什么经常打包还会经常丢」。
+// 今天量到的三条根因，本脚本各对一条：
+//  ① 装错 / 装旧（共用产物路径 + versionCode 恒 1 ⇒ adb 回 Success 而设备上还是旧码）
+//     ⇒ 产物 sidecar 现在必须带 `capability` 块，且与本脚本**当下**从构建输入算出的清单逐项相等；
+//       versionName 必须合身份形状、versionCode 必须比 ledger 里上一轮大、sha256 必须与包体实测一致。
+//  ② 真丢（`refreshSkills()` 全仓无调用方 ⇒ 模型永远只见 APK 内置那几条技能）
+//     ⇒ `skills.serverMerge.wired` 为 false 直接判红（见 --help 的"机检项"表）。
+//  ③ 假开关（屏幕上写着有、端上一个字节都没读）
+//     ⇒ 清单一律从**构建输入**（Dart 源码里的注册表 / 常量 / 装配调用点）算，
+//       绝不去读 UI 展示用的那份东西 —— UI 说"带"不算带，装配现场说带才算。
+//
+// 用法：
+//   node scripts/verify_capability_manifest.mjs                      # 构建输入清单 vs 期望表（有产物就一并核产物）
+//   node scripts/verify_capability_manifest.mjs --emit               # 只吐清单 JSON（agent_build.sh 写进 sidecar 用）
+//   node scripts/verify_capability_manifest.mjs --apk <apk> [--sidecar <p>] [--ledger <p>] [--line <package>]
+//   node scripts/verify_capability_manifest.mjs --self-test          # 自检：喂一份残缺清单，必须报红（防机检自己变假绿）
+//
+// 退出码：0=齐；1=有机检项红（缺档位 / 缺必需工具 / skills 注入为 0 / 身份不合规 / 产物与清单不符）；
+//         2=用法错（缺期望表、缺源文件这类没法判的情况）。
+//
+// 纪律：本脚本**只读**，一个字节都不写盘（--emit 也只往 stdout 打）。
+// ─────────────────────────────────────────────────────────────────────────────
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const APP = path.join(ROOT, 'src', 'app');
+const LIB = path.join(APP, 'lib');
+const TOOLS_DIR = path.join(LIB, 'features', 'agent', 'tools');
+const SKILLS_DIR = path.join(LIB, 'features', 'agent', 'skills');
+const EXPECTED_FILE = path.join(ROOT, 'scripts', 'capability_expected.json');
+const APK_DIR = path.join(APP, 'build', 'app', 'outputs', 'flutter-apk');
+const DEFAULT_APK = path.join(APK_DIR, 'app-debug.apk');
+const DEFAULT_LEDGER = path.join(APK_DIR, '.mb-identity.ledger');
+
+// 身份形状与 scripts/mb_apk_identity.sh 的 MB_ID_RE、端侧 build_number.dart 的 _gitStamp 同源。
+// 三处必须一致：改这里不改别处，就会出现"机检绿、屏幕上那一格却是灰的"。
+const ID_RE = /^([0-9a-fA-F]{7,40}|unknown)-\d{12}$/;
+
+const SIDECAR_REQUIRED_FIELDS = ['sha256', 'versionName', 'versionCode', 'package', 'mtime', 'gitHead'];
+
+// —————————————————————————— 小工具 ——————————————————————————
+const C = process.stdout.isTTY ? { r: '\x1b[31m', g: '\x1b[32m', y: '\x1b[33m', b: '\x1b[1m', z: '\x1b[0m' }
+  : { r: '', g: '', y: '', b: '', z: '' };
+const red = (s) => `${C.r}✗ ${s}${C.z}`;
+const green = (s) => `${C.g}✓ ${s}${C.z}`;
+const amber = (s) => `${C.y}! ${s}${C.z}`;
+const head = (s) => `\n${C.b}${s}${C.z}`;
+
+function rel(p) { return path.relative(ROOT, p); }
+function readSrc(p) {
+  if (!fs.existsSync(p)) fail(`读不到构建输入：${rel(p)}（清单必须从构建输入算，缺文件不许当"没有这项能力"糊过去）`, 2);
+  return fs.readFileSync(p, 'utf8');
+}
+function exists(p) { return fs.existsSync(p); }
+
+/**
+ * 去掉注释，**只留代码**。
+ *
+ * 为什么这一步是机检的命根子：`refreshSkills()` 那条"有没有人调用"的判定，如果连注释里的
+ * `refreshSkills()` 也算一次，那么我今天在三个文件里补的那些解释性注释就会把检查点亮成绿 ——
+ * 一条**没人调用**的能力被机检判成"有人调"，比没有机检更坏（它会让下一个人不再去查）。
+ * 所以调用点扫描一律在去注释后的文本上做。
+ *
+ * 刻意用**行级启发式**而不是完整词法器：这里唯一的敌人是"注释里的名字被当成调用点"。
+ *  ① `//` 只有在前一个字符不是 `:` 时才算注释（`http://` 这种串里的双斜杠不是注释）；
+ *  ② `/*` 只在行首（允许缩进）才算块注释 —— 本仓 Dart 里跨行块注释都是文档注释那种写法。
+ * 误判方向是安全的：真把代码当注释丢掉的后果是"少算一个调用点 ⇒ 报红"，
+ * 而漏删注释的后果是"多算一个调用点 ⇒ 假绿" —— 我们宁可多红一次让人来看，不要假绿。
+ */
+function stripComments(src) {
+  const out = [];
+  let inBlock = false;
+  for (const line of src.split('\n')) {
+    const trimmed = line.replace(/^\s+/, '');
+    if (inBlock) {
+      const end = line.indexOf('*/');
+      if (end < 0) { out.push(''); continue; }
+      inBlock = false;
+      out.push(line.slice(end + 2));
+      continue;
+    }
+    if (/^\/\*/.test(trimmed)) {
+      const end = line.indexOf('*/');
+      if (end < 0) { inBlock = true; out.push(''); continue; }
+      out.push(line.slice(end + 2));
+      continue;
+    }
+    let cut = -1;
+    for (let i = 0; i < line.length - 1; i++) {
+      if (line[i] === '/' && line[i + 1] === '/' && line[i - 1] !== ':') { cut = i; break; }
+    }
+    out.push(cut < 0 ? line : line.slice(0, cut));
+  }
+  return out.join('\n');
+}
+
+/** 去注释后的源码缓存（同一文件会被多轮扫描用到）。 */
+const codeCache = new Map();
+function codeOf(file) {
+  if (!codeCache.has(file)) codeCache.set(file, stripComments(readSrc(file)));
+  return codeCache.get(file);
+}
+
+/** 从 `if (cond) {` 里取 cond（括号配平，别用非贪婪正则 —— 条件里有 `)` 就会截错）。 */
+function gateAt(lines, i) {
+  for (let k = i; k >= Math.max(0, i - 8); k--) {
+    const line = lines[k];
+    const at = line.indexOf('if (');
+    if (at < 0) continue;
+    let depth = 0;
+    let out = '';
+    for (let p = at + 3; p < line.length; p++) {
+      const ch = line[p];
+      if (ch === '(') { depth++; if (depth === 1) continue; }
+      if (ch === ')') { depth--; if (depth === 0) return out.trim(); }
+      out += ch;
+    }
+    return out.trim(); // 条件跨行：这一版只取本行内的那一段，宁可少要一个 gate 也不要拼错
+  }
+  return null;
+}
+
+/** 用法错/无法判定就到此为止（退出码可与"机检红"区分开，红是 1，没法判是 2）。 */
+function fail(msg, code = 1) {
+  console.log(red(msg));
+  process.exit(code);
+}
+
+function walk(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walk(p, out);
+    else if (e.name.endsWith('.dart')) out.push(p);
+  }
+  return out;
+}
+
+function gitHead() {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8', timeout: 10000 }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
+
+function sha256(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+// —————————————————————————— 清单：从构建输入算 ——————————————————————————
+
+/** `static const int tierEasy = 0;` / `static const String replicaFlag = 'replicaMode';` */
+function parseTierRegistry() {
+  const src = readSrc(path.join(LIB, 'features', 'creation', 'tier_config.dart'));
+  const consts = {};
+  for (const m of src.matchAll(/static const int\s+(tier\w+)\s*=\s*(\d+)\s*;/g)) consts[m[1]] = Number(m[2]);
+  const flags = {};
+  for (const m of src.matchAll(/static const String\s+(\w+Flag)\s*=\s*'([^']*)'\s*;/g)) flags[m[1]] = m[2];
+  const allStart = src.indexOf('List<CreationTierSpec> all = [');
+  if (allStart < 0) fail('tier_config.dart 里找不到 `List<CreationTierSpec> all = [`（屏幕上那条档位条的唯一数据源）', 2);
+  const allBlock = src.slice(allStart, src.indexOf('];', allStart));
+  const specs = [];
+  for (const m of allBlock.matchAll(/CreationTierSpec\(\s*([\s\S]*?)\n\s*\),/g)) {
+    const body = m[1];
+    const tierRef = (body.match(/tier:\s*(tier\w+)/) || [])[1];
+    const label = (body.match(/label:\s*'([^']*)'/) || [])[1];
+    const flagKeyRef = (body.match(/flagKey:\s*(\w+Flag)\b/) || [])[1];
+    if (!tierRef) continue;
+    specs.push({
+      id: tierRef,
+      tier: consts[tierRef] ?? null,
+      label: label ?? '',
+      flagKey: flagKeyRef ? (flags[flagKeyRef] ?? null) : null,
+      flagKeyRef: flagKeyRef ?? null,
+    });
+  }
+  return { consts, flags, specs };
+}
+
+/** 工具：`const String kXxxToolName = 'a.b';` + `AgentTool buildXxxTool(` + 谁调了它。 */
+function parseTools(libFiles, bootstrapFile) {
+  const nameConsts = {}; // kXxxToolName -> 'a.b'
+  const builders = {};   // buildXxx -> {file, toolConst}
+  for (const f of walk(TOOLS_DIR)) {
+    const src = readSrc(f); // 常量与 builder 名在注释里不会重复出现，这里用原文
+    for (const m of src.matchAll(/const String\s+(k\w+ToolName)\s*=\s*'([^']*)'\s*;/g)) nameConsts[m[1]] = m[2];
+    const lines = src.split('\n');
+    let current = null;
+    for (const line of lines) {
+      const bm = line.match(/^\s*(?:AgentTool|Future<AgentTool>)\s+(build\w+Tool)\s*\(/);
+      if (bm) { current = bm[1]; builders[current] = { file: f, toolConst: null, toolName: null }; continue; }
+      if (current) {
+        const nm = line.match(/name:\s*(k\w+ToolName)\s*,/);
+        if (nm && !builders[current].toolConst) {
+          builders[current].toolConst = nm[1];
+          builders[current].toolName = nameConsts[nm[1]] ?? null;
+        }
+      }
+    }
+  }
+  // 装配处显式传给了 buildAgentEngine 哪些参数（决定 `if (x != null)` 那道闸在伴创会话里到底成不成立）。
+  const bootSrc = codeOf(bootstrapFile);
+  const bootCall = bootSrc.slice(bootSrc.indexOf('buildAgentEngine('));
+  const suppliedParams = new Set([...bootCall.matchAll(/^\s*([A-Za-z_]\w*)\s*:/gm)].map((m) => m[1]));
+  // 调用点：装配侧（agent_config 的 buildAgentEngine / agent_bootstrap 的装配与挂载器）调了哪些 builder。
+  const calls = {}; // builder -> [{file, gate, gateParam, supplied}]
+  for (const f of libFiles) {
+    const src = codeOf(f); // ← 去注释：注释里提一句 buildXxxTool( 不算调用点
+    const lines = src.split('\n');
+    lines.forEach((line, i) => {
+      for (const name of Object.keys(builders)) {
+        if (builders[name].file === f) continue; // 定义处不算调用
+        if (!new RegExp(`\\b${name}\\(`).test(line)) continue;
+        // 就近取一条 `if (...)` 当作挂载条件：`if (config.webSearchEnabled && webSearch != null)` 这种
+        // "关着就在注册表里不存在"的写法，条件本身就是要机检的东西（它决定这条能力在不在这颗包里）。
+        const gate = gateAt(lines, i);
+        // 条件形如 `xxx != null` 时，这个 xxx 是 buildAgentEngine 的一个入参：
+        // 伴创会话到底挂不挂得上，取决于装配处有没有把那个参数递进来（`catalog.lookup` 就没递）。
+        const gp = gate ? (gate.match(/^([A-Za-z_]\w*)\s*!=\s*null$/) || [])[1] : null;
+        (calls[name] ||= []).push({
+          file: f,
+          gate,
+          gateParam: gp,
+          supplied: gp ? suppliedParams.has(gp) : null,
+        });
+      }
+    });
+  }
+  const tools = [];
+  for (const [builder, meta] of Object.entries(builders)) {
+    const cs = calls[builder] || [];
+    const gate = cs.map((c) => c.gate).find(Boolean) ?? null;
+    const gateParam = cs.map((c) => c.gateParam).find(Boolean) ?? null;
+    const supplied = gateParam ? cs.some((c) => c.gateParam === gateParam && c.supplied) : null;
+    tools.push({
+      name: meta.toolName ?? null,
+      nameConst: meta.toolConst ?? null,
+      builder,
+      definedIn: rel(meta.file),
+      mounted: cs.length > 0,
+      calledFrom: cs.map((c) => rel(c.file)),
+      gate,
+      // 伴创会话此刻是不是真挂得上：条件里的入参有没有被装配处递进来。
+      mountedInCocreate: cs.length > 0 ? (gateParam ? supplied : true) : false,
+    });
+  }
+  tools.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return { nameConsts, tools };
+}
+
+/** APK 内置技能（`kBuiltinSkills` 里那几条）+ 服务端下发那层到底有没有人拉。 */
+function parseSkills(libFiles) {
+  const src = readSrc(path.join(SKILLS_DIR, 'builtin_skills.dart'));
+  const start = src.indexOf('kBuiltinSkills = [');
+  if (start < 0) fail('builtin_skills.dart 里找不到 `kBuiltinSkills = [`（APK 内置的最小集，离线兜底的那几条）', 2);
+  const block = src.slice(start, src.indexOf('\n];', start) > 0 ? src.indexOf('\n];', start) : src.length);
+  const names = [];
+  for (const m of block.matchAll(/AgentSkill\(\s*[\s\S]{0,200}?name:\s*'([^']*)'/g)) names.push(m[1]);
+
+  // 服务端下发那一层（rank 150）到底有没有人拉：**只看去注释之后的调用点**。
+  // 这是全脚本最容易"假绿"的一项 —— 定义旁边、文档里、测试里提一句 `refreshSkills()` 都不算有人调。
+  const refreshCallers = [];
+  const mergeCallers = [];
+  for (const f of libFiles) {
+    const lines = codeOf(f).split('\n');
+    lines.forEach((line, i) => {
+      if (/\brefreshSkills\s*\(/.test(line) && !/Future<bool>\s+refreshSkills\s*\(/.test(line)) {
+        refreshCallers.push(`${rel(f)}:${i + 1}`);
+      }
+      if (/\.mergeRemote\s*\(/.test(line)) mergeCallers.push(`${rel(f)}:${i + 1}`);
+    });
+  }
+  // 目录进 prompt 的那条路是**冻成字符串**还是**每步现取**：冻住的话拉回来也看不见（今天就是这样）。
+  const runner = codeOf(path.join(LIB, 'features', 'agent', 'engine', 'agent_runner.dart'));
+  const cfg = codeOf(path.join(LIB, 'features', 'agent', 'agent_config.dart'));
+  const catalogLive = /skillsCatalogProvider\s*\?\.\s*call\(\)/.test(runner) && /skillsCatalogProvider\s*:/.test(cfg);
+  const defaultSkillsEnabled = !/this\.skillsEnabled\s*=\s*false\s*,/.test(cfg);
+  return {
+    builtin: names,
+    builtinCount: names.length,
+    // 模型**保证**能看见的下限：内置集（服务端下发是增强，取不到就得退回这里）。
+    injectedMin: defaultSkillsEnabled ? names.length : 0,
+    defaultSkillsEnabled,
+    catalogLive,
+    serverMerge: {
+      wired: refreshCallers.length > 0,
+      refreshCallers,
+      mergeCallers,
+    },
+  };
+}
+
+/** 装配现场：智能体档那条会话到底接没接线。 */
+function parseAgentAssembly() {
+  const boot = codeOf(path.join(LIB, 'features', 'agent', 'agent_bootstrap.dart'));
+  const main = codeOf(path.join(LIB, 'main.dart'));
+  const assembled = /AgentSession\s+buildCocreateSession\s*\(/.test(boot) && /buildAgentEngine\s*\(/.test(boot);
+  const wiredIntoApp = /agentSessionProvider\.overrideWith\(/.test(main) && /buildCocreateSession\s*\(/.test(main);
+  // 会话每回合开头有没有去对齐工具与技能（挂载器 + 拉取器）。这两个是"装配之外还会掉"的那一半。
+  const webMountWired = /class\s+AgentWebSearchMount\b/.test(boot) && /webSearch\?\.sync\(/.test(boot);
+  const skillsPullWired = /AgentSkillsRefresher\s*\(/.test(boot) && /_syncSkillsCatalog\s*\(\s*\)/.test(boot);
+  return {
+    assembled,
+    wiredIntoApp,
+    webMountWired,
+    skillsPullWired,
+    sessionClass: /class\s+AgentBridgeSession\b/.test(boot) ? 'AgentBridgeSession' : null,
+  };
+}
+
+function computeManifest() {
+  const libFiles = walk(LIB);
+  const bootstrapFile = path.join(LIB, 'features', 'agent', 'agent_bootstrap.dart');
+  const tiers = parseTierRegistry();
+  const { tools } = parseTools(libFiles, bootstrapFile);
+  const skills = parseSkills(libFiles);
+  const agent = parseAgentAssembly();
+  const replicaConst = tiers.consts.tierReplica;
+  const replicaSpec = tiers.specs.find((s) => s.id === 'tierReplica');
+  const replicaFlag = tiers.flags.replicaFlag ?? null;
+  const shellFile = path.join(LIB, 'features', 'create', 'shell_replica.dart');
+  const createPage = readSrc(path.join(LIB, 'features', 'create', 'create_page.dart'));
+  const shellDeclared = exists(shellFile) && /class\s+ShellReplica\s+extends/.test(readSrc(shellFile));
+  const shellRouted = /CreationTiers\.tierReplica\s*=>[\s\S]{0,120}?ShellReplica\s*\(/.test(createPage);
+  return {
+    schema: 'musicbox.capability.manifest/v1',
+    generatedAt: new Date().toISOString(),
+    gitHead: gitHead(),
+    sources: {
+      tierConfig: rel(path.join(LIB, 'features', 'creation', 'tier_config.dart')),
+      bootstrap: rel(path.join(LIB, 'features', 'agent', 'agent_bootstrap.dart')),
+      tools: rel(TOOLS_DIR),
+      builtinSkills: rel(path.join(SKILLS_DIR, 'builtin_skills.dart')),
+      shellReplica: rel(shellFile),
+      createPage: rel(path.join(LIB, 'features', 'create', 'create_page.dart')),
+    },
+    tiers: {
+      registry: tiers.specs,
+      flags: tiers.flags,
+      consts: tiers.consts,
+    },
+    agentTier: { ...agent, flagKey: tiers.flags.cocreateFlag ?? null },
+    replicaTier: {
+      registered: !!replicaSpec,
+      tier: replicaConst ?? null,
+      flagKey: replicaSpec?.flagKey ?? null,
+      expectedFlagKey: replicaFlag,
+      flagKeyOk: !!replicaSpec && replicaSpec.flagKey === replicaFlag,
+      shellDeclared,
+      shellRouted,
+      present: !!replicaSpec && replicaSpec.flagKey === replicaFlag && shellDeclared && shellRouted,
+    },
+    tools,
+    skills,
+  };
+}
+
+// —————————————————————————— 期望表与判红 ——————————————————————————
+/**
+ * 为什么是"一张显式期望表"而不是"所有线都该带所有能力"：
+ * 一条线本来就没有复刻档，和复刻档掉了，机检看到的**现象是同一个**（清单里没有它）。
+ * 没有期望表，机检只能二选一：要么把前者也报成红（逼人绕开闸门），要么把后者也放过去（等于没检查）。
+ * 所以每条线该带什么必须写死在 scripts/capability_expected.json 里，改动必须写注释说明为什么。
+ */
+function loadExpected() {
+  if (!exists(EXPECTED_FILE)) fail(`缺期望表 ${rel(EXPECTED_FILE)} —— 没有它，机检分不出"本来就没有"和"掉了"`, 2);
+  try {
+    return JSON.parse(fs.readFileSync(EXPECTED_FILE, 'utf8'));
+  } catch (e) {
+    return fail(`期望表不是合法 JSON：${rel(EXPECTED_FILE)} —— ${e.message}`, 2);
+  }
+}
+
+/** 期望表里一条线的合法项。写错名字（比如把 tiers.replicaTier 写成 replicaTier）会被静默忽略 ——
+ *  而"静默忽略"在闸门里等于**少查一项还不说**，那是假绿的一种，必须红。 */
+const EXPECTED_ENTRY_KEYS = new Set([
+  'tiers', 'requiredTools', 'minSkillsInjected', 'requireServerSkillMerge', 'requireLiveSkillsCatalog',
+]);
+const TIER_KEYS = new Set(['agentTier', 'replicaTier']);
+const TIER_VALUES = new Set(['required', 'optional', 'absent']);
+
+/** `default` 是**地板**，不是备选：这条线没写的项一律由 default 补上（写了的才算覆盖）。
+ *  以前是"命中 lines 就整条替换"，于是新登记一条线时少写一项 = 那一项从此不查，还不报 —— 假绿。 */
+function mergeEntry(base, line) {
+  if (!base) return line ?? null;
+  if (!line) return base;
+  const out = { ...base, ...line };
+  out.tiers = { ...(base.tiers || {}), ...(line.tiers || {}) };
+  if (Array.isArray(line.requiredTools)) out.requiredTools = line.requiredTools;
+  return out;
+}
+
+/** 表本身的 lint：不认识的项 / 不认识的档位项 / 不认识的取值，一律红。 */
+function lintEntry(key, raw, merged) {
+  const reds = [];
+  const entry = merged || raw;
+  if (!raw) return reds;
+  if (!merged) { // 没给合并结果时就按原样判形状（default 自己就是这种情况）
+    return _lintKeys(key, raw).concat(_lintShape(key, raw));
+  }
+  // 项名对不对看**原始那一条**（写错位置的项不会出现在合并结果里，正是它该被逮住的地方）；
+  // 形状对不对看**合并之后**那一份（default 是地板，线里没写不等于没有 —— 拿原始那份判形状会冤枉人）。
+  return _lintKeys(key, raw).concat(_lintShape(key, entry));
+}
+
+function _lintKeys(key, entry) {
+  const reds = [];
+  for (const k of Object.keys(entry)) {
+    if (k.startsWith('$')) continue; // `$xxx` 是给人看的注释项（这份表要求写清"为什么"）
+    if (!EXPECTED_ENTRY_KEYS.has(k)) {
+      reds.push(`期望表 ${key} 里有**机检不认识的项 "${k}"** —— 它不会生效，等于这一项没人查。`
+        + `机检只认：${[...EXPECTED_ENTRY_KEYS].join(' / ')}（档位项写在 tiers 里面）`);
+    }
+  }
+  return reds;
+}
+
+function _lintShape(key, entry) {
+  const reds = [];
+  for (const [name, want] of Object.entries(entry.tiers || {})) {
+    if (!TIER_KEYS.has(name)) {
+      reds.push(`期望表 ${key}.tiers 里有不认识的档位项 "${name}"（只认 ${[...TIER_KEYS].join(' / ')}）`);
+    } else if (!TIER_VALUES.has(want)) {
+      reds.push(`期望表 ${key}.tiers.${name} = "${want}" 不认识（只支持 required / optional / absent）`);
+    }
+  }
+  if (!Number.isFinite(Number(entry.minSkillsInjected))) {
+    reds.push(`期望表 ${key}.minSkillsInjected 不是个数（"${entry.minSkillsInjected}"）`);
+  }
+  if (!Array.isArray(entry.requiredTools) || entry.requiredTools.some((t) => typeof t !== 'string')) {
+    reds.push(`期望表 ${key}.requiredTools 必须是工具名的数组`);
+  }
+  return reds;
+}
+
+function pickLine(expected, wanted) {
+  const lines = expected.lines || {};
+  if (wanted && lines[wanted]) {
+    return { key: wanted, entry: mergeEntry(expected.default, lines[wanted]) };
+  }
+  if (wanted) {
+    return {
+      key: wanted,
+      entry: expected.default ?? null,
+      note: `期望表里没有 "${wanted}" 这一条线，按 default 判（**新增一条线就得在表里登记它该带什么**）`,
+    };
+  }
+  const keys = Object.keys(lines);
+  if (keys.length === 1) return { key: keys[0], entry: mergeEntry(expected.default, lines[keys[0]]) };
+  return { key: 'default', entry: expected.default ?? null, note: '没指定线（--line <package>），按 default 判' };
+}
+
+/** 档位三态：required / optional / absent。返回 {red:[], warn:[], ok:[]}。 */
+function checkManifestAgainstExpected(manifest, entry) {
+  const reds = [], warns = [], oks = [];
+  if (!entry) { reds.push('期望表里没有这条线的条目，也没有 default —— 无从判定该带什么'); return { reds, warns, oks }; }
+
+  const tierChecks = entry.tiers || {};
+  const readouts = {
+    agentTier: () => manifest.agentTier.assembled && manifest.agentTier.wiredIntoApp,
+    replicaTier: () => manifest.replicaTier.present,
+  };
+  const explain = {
+    agentTier: () => `装配=${manifest.agentTier.assembled ? '已装配' : '未装配'}，接线=${manifest.agentTier.wiredIntoApp ? 'main.dart 已 override' : 'main.dart 未 override'}`,
+    replicaTier: () => `档位在册=${manifest.replicaTier.registered}，灰度位=${manifest.replicaTier.flagKey}（应为 ${manifest.replicaTier.expectedFlagKey}），`
+      + `shell 在册=${manifest.replicaTier.shellDeclared}，创建页路由=${manifest.replicaTier.shellRouted}`,
+  };
+  for (const [name, want] of Object.entries(tierChecks)) {
+    const read = readouts[name];
+    if (!read) continue; // 项名写错由 lintEntry 统一报（它扫全表，不只这一条线）
+    const have = read();
+    if (want === 'required') {
+      if (have) oks.push(`档位 ${name}：带（${explain[name]()}）`);
+      else reds.push(`档位 ${name}：**期望这条线带，构建输入里没有**（${explain[name]()}）—— 这就是"能力打包丢了"的形状`);
+    } else if (want === 'absent') {
+      if (have) reds.push(`档位 ${name}：**期望表说这条线本来就不带，构建输入里却有**（${explain[name]()}）`
+        + ` —— 要么改 capability_expected.json 并写明为什么，要么把它从这条线摘掉；不许让表与现实各说一套`);
+      else oks.push(`档位 ${name}：按期望表本来就不带（跳过，不算红 —— 这正是与"掉了"的区别）`);
+    } else if (want === 'optional') {
+      oks.push(`档位 ${name}：${have ? '带' : '没带'}（期望表标 optional，两种都不拦）`);
+    }
+    // 取值写错同样由 lintEntry 统一报，免得同一件事在两份判定里各红一次。
+  }
+
+  for (const t of entry.requiredTools || []) {
+    const hit = manifest.tools.find((x) => x.name === t);
+    if (!hit) reds.push(`必需工具 ${t}：**构建输入里根本没有这个工具名**（tools/*.dart 里没有哪个 builder 注册了它）`);
+    else if (!hit.mounted) reds.push(`必需工具 ${t}：定义在 ${hit.definedIn}，但**装配侧没有任何调用点** —— 注册表里不会存在，模型看不见它`);
+    else if (hit.mountedInCocreate === false) {
+      reds.push(`必需工具 ${t}：装配侧有调用点，但伴创会话那个入参从没被递进来（条件 ${hit.gate}）—— 定义与注册都在，伴创那条路上就是挂不上`);
+    } else oks.push(`必需工具 ${t}：在册（${hit.builder} ← ${hit.calledFrom.join(', ')}${hit.gate ? `，条件：${hit.gate}` : ''}）`);
+  }
+  // 在册但伴创挂不上的工具：不是红（它不是必需项），但必须**说出来**。
+  // `catalog.lookup` 就是这一类：内置技能正文要求模型"用 catalog.lookup 返回的词出候选"，
+  // 而装配处从没递那个入参 —— 技能在要求一件装配没给的能力，模型只能自己编词。
+  for (const t of manifest.tools.filter((x) => x.mounted && x.mountedInCocreate === false)) {
+    warns.push(`工具 ${t.name} 在伴创会话里挂不上（条件 ${t.gate} 的入参没被装配处递进来）—— 有技能正文指望它的话，那条技能就是空的`);
+  }
+
+  const minSkills = Number(entry.minSkillsInjected ?? 0);
+  const injected = manifest.skills.injectedMin;
+  if (injected === 0) {
+    reds.push(`skills 注入数 = **0**：模型一个技能都看不见（内置集 ${manifest.skills.builtinCount} 条，`
+      + `目录开关=${manifest.skills.defaultSkillsEnabled ? '开' : '关'}）—— 这条按老板点名的"能力真丢"判红`);
+  } else if (injected < minSkills) {
+    reds.push(`skills 注入数 ${injected} < 期望表要求的下限 ${minSkills}（内置清单：${manifest.skills.builtin.join(', ') || '空'}）`);
+  } else {
+    oks.push(`skills 注入数 = ${injected}（≥ 期望下限 ${minSkills}；内置：${manifest.skills.builtin.join(', ')}）`);
+  }
+
+  if (entry.requireServerSkillMerge) {
+    if (manifest.skills.serverMerge.wired) {
+      oks.push(`服务端技能目录（rank 150）有调用方：${manifest.skills.serverMerge.refreshCallers.join(', ')}`);
+    } else {
+      reds.push('服务端技能目录**没人拉**：`refreshSkills()` 全仓零调用方 ⇒ 模型永远只见 APK 内置那几条技能。'
+        + '（今天查实的那条真丢：见 lib/features/agent/skills/agent_skills_refresh.dart）');
+    }
+  }
+  if (entry.requireLiveSkillsCatalog) {
+    if (manifest.skills.catalogLive) oks.push('技能目录是**每步现取**进 prompt（不是冻在装配那一刻的字符串）');
+    else reds.push('技能目录被冻成装配时的字符串：`refreshSkills()` 拉回来的东西进不了模型看见的目录（"修了但看不见"那种）');
+  }
+  return { reds, warns, oks };
+}
+
+/** sidecar / 包体 / ledger 三方：身份与"清单是不是当前这份"。 */
+function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
+  const reds = [], warns = [], oks = [];
+  if (!sidecarPath || !exists(sidecarPath)) {
+    reds.push(`没有 sidecar（${sidecarPath || '(未给)'}）—— 没有自证块的产物一律不许上岗（--check 会把它移进 quarantine）`);
+    return { reds, warns, oks, skip: true };
+  }
+  let sc;
+  try { sc = JSON.parse(fs.readFileSync(sidecarPath, 'utf8')); }
+  catch (e) { reds.push(`sidecar 不是合法 JSON：${rel(sidecarPath)} —— ${e.message}`); return { reds, warns, oks, skip: true }; }
+
+  for (const f of SIDECAR_REQUIRED_FIELDS) {
+    if (sc[f] === undefined || sc[f] === null || sc[f] === '' || sc[f] === 0) {
+      reds.push(`sidecar 缺必备字段 ${f}（六项必备：${SIDECAR_REQUIRED_FIELDS.join('/')}）`);
+    }
+  }
+  oks.push(`sidecar：${rel(sidecarPath)}`);
+
+  // ① 身份形状与单调性（"装旧包"就是死在这两条上：同版本 -r 被静默跳过而 adb 照样回 Success）
+  if (!ID_RE.test(String(sc.versionName ?? ''))) {
+    reds.push(`versionName=${sc.versionName} 不合身份形状（应匹配 ${ID_RE}）—— 这颗不是本入口编的，或 gradle 没吃到注入`);
+  } else oks.push(`versionName=${sc.versionName} 合身份形状`);
+
+  const m = Number(sc.versionCode);
+  if (!Number.isInteger(m) || m <= 0) {
+    reds.push(`versionCode=${sc.versionCode} 不是正的 epoch 分钟 —— 单调性无从证明`);
+  } else if (exists(ledgerPath)) {
+    const rows = fs.readFileSync(ledgerPath, 'utf8').split('\n')
+      .filter((l) => l && !l.startsWith('#'))
+      .map((l) => l.split('|'))
+      .filter((c) => /^\d+$/.test(c[0] || ''))
+      .map((c) => ({ m: Number(c[0]), vn: c[1], tag: c[4] }));
+    const ms = [...new Set(rows.map((r) => r.m))];
+    let prev = -1, back = null;
+    for (const x of ms) { if (x <= prev && back === null) back = `${prev} → ${x}`; prev = x; }
+    if (back) reds.push(`ledger 里 versionCode 出现倒退/重号（${back}）—— 同版本 -r 会被 PackageManager 静默跳过`);
+    const max = ms.length ? Math.max(...ms) : 0;
+    if (m !== max) reds.push(`sidecar.versionCode=${m} 不是 ledger 里最大的那个（最大 ${max}）—— 这颗包比 ledger 上最新一轮旧，装上去就是"打包把能力弄丢"的错觉来源`);
+    const row = rows.find((r) => r.m === m);
+    if (!row) reds.push(`ledger（${rel(ledgerPath)}）里没有 M=${m} 的记录 —— 没登记的号不许上岗`);
+    else if (row.vn !== sc.versionName) reds.push(`ledger 说 M=${m} 的 versionName 是 ${row.vn}，sidecar 写的是 ${sc.versionName} —— 号与串不同源，一定有人在别处另算了身份`);
+    else oks.push(`versionCode=${m} 严格大于上一轮，且在 ledger 里有「${m}|${row.vn}」记录`);
+  } else {
+    warns.push(`没有 ledger（${rel(ledgerPath)}）—— 单调性这条判不了（首次构建属正常，之后不该出现）`);
+  }
+
+  // ② 包体实测 sha256：文件名对、内容不对的那种，只能靠它
+  if (apkPath && exists(apkPath)) {
+    const actual = sha256(apkPath);
+    if (actual !== sc.sha256) reds.push(`包体实测 sha256=${actual.slice(0, 12)}… 与 sidecar 说的 ${String(sc.sha256).slice(0, 12)}… 不一致 —— **内容被换过**，这颗不许装`);
+    else oks.push(`sha256 与包体实测一致（${actual.slice(0, 12)}…）`);
+  } else {
+    warns.push(`没有 apk 文件（${apkPath || '(未给)'}），只核了 sidecar 自己`);
+  }
+
+  // ③ 能力清单：sidecar 里那份必须等于**当下构建输入算出来的这一份**
+  if (!sc.capability) {
+    reds.push('sidecar 没有 capability 块 —— 裸 `flutter build`（或旧入口）出来的产物无法自证能力，按陌生产物处置');
+  } else {
+    const a = stripVolatile(sc.capability);
+    const b = stripVolatile(manifest);
+    const diff = deepDiff(a, b);
+    if (diff.length) {
+      reds.push(`sidecar.capability 与当前构建输入算出的清单不一致（${diff.length} 处）：`);
+      for (const d of diff.slice(0, 12)) reds.push(`    · ${d}`);
+      reds.push('  ⇒ 这颗包不是按现在这些源码编的（装旧包 / 编完又改过），或者构建输入在编完之后被动过。');
+    } else {
+      oks.push('sidecar.capability == 当前构建输入算出的能力清单（档位/工具/skills 全一致）');
+    }
+  }
+  return { reds, warns, oks };
+}
+
+function stripVolatile(o) {
+  if (!o || typeof o !== 'object') return o;
+  if (Array.isArray(o)) return o.map(stripVolatile);
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (['generatedAt', 'gitHead', 'sources'].includes(k)) continue; // 这三项随时间/工作区变，不进对账
+    out[k] = stripVolatile(v);
+  }
+  return out;
+}
+
+function deepDiff(a, b, prefix = '', out = []) {
+  const ta = a === null ? 'null' : Array.isArray(a) ? 'array' : typeof a;
+  const tb = b === null ? 'null' : Array.isArray(b) ? 'array' : typeof b;
+  if (ta !== tb) { out.push(`${prefix || '(root)'}: 类型不同 ${ta} vs ${tb}`); return out; }
+  if (ta === 'object') {
+    const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+    for (const k of [...keys].sort()) deepDiff(a?.[k], b?.[k], prefix ? `${prefix}.${k}` : k, out);
+    return out;
+  }
+  if (ta === 'array') {
+    const n = Math.max((a || []).length, (b || []).length);
+    for (let i = 0; i < n; i++) deepDiff(a?.[i], b?.[i], `${prefix}[${i}]`, out);
+    return out;
+  }
+  if (JSON.stringify(a) !== JSON.stringify(b)) out.push(`${prefix}: sidecar=${JSON.stringify(a)} ≠ 构建输入=${JSON.stringify(b)}`);
+  return out;
+}
+
+// —————————————————————————— 自检：机检自己会不会假绿 ——————————————————————————
+function selfTest() {
+  console.log(head('自检：把一份"能力残缺"的清单喂进判定器，它必须报红'));
+  const expected = loadExpected();
+  const base = computeManifest();
+  const entry = pickLine(expected, Object.keys(expected.lines || {})[0] ?? null).entry;
+  const broken = structuredClone(base);
+  broken.replicaTier = { ...broken.replicaTier, present: false, registered: false, shellRouted: false };
+  broken.tools = broken.tools.filter((t) => t.name !== 'music.propose_generate');
+  broken.skills = { ...broken.skills, injectedMin: 0, builtin: [], builtinCount: 0,
+    serverMerge: { wired: false, refreshCallers: [], mergeCallers: [] } };
+  broken.agentTier = { ...broken.agentTier, assembled: false };
+  const { reds } = checkManifestAgainstExpected(broken, entry);
+  // 第二腿（对照组）：期望表写明"这条线本来就不带复刻档"，且现场确实没有 —— 这一项**不许**报红。
+  // 少了这条断言，判定器就会把"本来就没有"和"掉了"混判，而分不开这两件事正是期望表存在的全部理由。
+  const legitAbsent = structuredClone(base);
+  legitAbsent.replicaTier = { ...legitAbsent.replicaTier, present: false, registered: false, shellDeclared: false, shellRouted: false };
+  const absentEntry = { ...entry, tiers: { ...(entry.tiers || {}), replicaTier: 'absent' } };
+  const absentReds = checkManifestAgainstExpected(legitAbsent, absentEntry).reds.filter((r) => r.includes('replicaTier'));
+  for (const r of absentReds) console.log('  ' + red(`（对照组失效）${r}`));
+  if (absentReds.length) {
+    console.log(red('判定器把"期望表说本来就不带"也判成了红 —— 分不开"本来就没有"与"掉了"，这张期望表就是多余的'));
+    return 1;
+  }
+  console.log(green('判定器对"期望表写明本来就不带、现场也确实没有"不给红（与"掉了"分得开）'));
+
+  const mustHit = ['档位', '必需工具', 'skills 注入数', 'refreshSkills'];
+  const missed = mustHit.filter((k) => !reds.some((r) => r.includes(k)));
+  for (const r of reds) console.log('  ' + red(r));
+  if (missed.length) {
+    console.log(red(`判定器没能在残缺清单上报出这些项：${missed.join(' / ')} —— 机检自己变成假绿了，这比没有机检更坏`));
+    return 1;
+  }
+  console.log(green(`判定器在残缺清单上报出 ${reds.length} 条红（缺档位 / 缺必需工具 / skills 为 0 / 下发没人拉，四类都咬到了）`));
+  return 0;
+}
+
+// —————————————————————————— CLI ——————————————————————————
+function parseArgs(argv) {
+  const a = { mode: 'check', apk: DEFAULT_APK, sidecar: null, ledger: DEFAULT_LEDGER, line: null, noArtifact: false };
+  for (let i = 0; i < argv.length; i++) {
+    const v = argv[i];
+    switch (v) {
+      case '--emit': a.mode = 'emit'; break;
+      case '--self-test': a.mode = 'self-test'; break;
+      case '--no-artifact': a.noArtifact = true; break;
+      case '--apk': a.apk = argv[++i]; break;
+      case '--sidecar': a.sidecar = argv[++i]; break;
+      case '--ledger': a.ledger = argv[++i]; break;
+      case '--line': a.line = argv[++i]; break;
+      case '-h': case '--help': a.mode = 'help'; break;
+      default: fail(`未知参数：${v}（--help 看用法）`, 2);
+    }
+  }
+  if (!a.sidecar) a.sidecar = `${a.apk}.manifest.json`;
+  return a;
+}
+
+const HELP = `用法：
+  node scripts/verify_capability_manifest.mjs [--apk <apk>] [--sidecar <p>] [--ledger <p>] [--line <package>]
+  node scripts/verify_capability_manifest.mjs --emit
+  node scripts/verify_capability_manifest.mjs --self-test
+
+机检项（红 = 非零退出）：
+  · 期望表 required 的档位（智能体 / 复刻）在构建输入里没有 —— 与"这条线本来就不带"分开判（absent 不算红）；
+  · 必需工具（knowledge.web_search / agent.ask_user / music.propose_generate）没有装配调用点；
+  · skills 注入数为 0，或低于期望表下限；
+  · 服务端技能目录（rank 150）没有调用方（refreshSkills 零调用方那条真丢）；
+  · 技能目录冻在装配那一刻（拉回来也进不了 prompt）；
+  · versionName 不合身份形状、versionCode 不比 ledger 上一轮大、与 ledger 的号串不同源；
+  · 包体 sha256 与 sidecar 不符；sidecar.capability 与当前构建输入算出的清单不符、或根本没有 capability 块。`;
+
+function main() {
+  const a = parseArgs(process.argv.slice(2));
+  if (a.mode === 'help') { console.log(HELP); return 0; }
+  const manifest = computeManifest();
+  if (a.mode === 'emit') { process.stdout.write(JSON.stringify(manifest) + '\n'); return 0; }
+  if (a.mode === 'self-test') return selfTest();
+
+  const expected = loadExpected();
+  const line = pickLine(expected, a.line);
+  let fails = 0;
+  const report = ({ reds = [], warns = [], oks = [] }, title) => {
+    console.log(head(title));
+    for (const r of reds) { console.log('  ' + red(r)); }
+    for (const w of warns) console.log('  ' + amber(w));
+    for (const o of oks) console.log('  ' + green(o));
+    fails += reds.length;
+  };
+
+  console.log(`${C.b}· 能力清单机检${C.z} ｜ 线=${line.key} ｜ git=${manifest.gitHead.slice(0, 7)} ｜ 构建输入 ${manifest.sources.tierConfig}`);
+  // 期望表自己也是被检对象：它写错一项就静默少查一项，那正是假绿最好长出来的地方。
+  const tableReds = [...lintEntry('default', expected.default)];
+  for (const [k, v] of Object.entries(expected.lines || {})) {
+    tableReds.push(...lintEntry(`lines["${k}"]`, v, mergeEntry(expected.default, v)));
+  }
+  if (tableReds.length) {
+    console.log(head('期望表 lint'));
+    for (const r of tableReds) console.log('  ' + red(r));
+    fails += tableReds.length;
+  }
+  if (line.note) console.log('  ' + amber(line.note));
+  if (!line.entry) console.log('  ' + amber('期望表没有这条线的 default 条目 —— 只核产物，不核"该带什么"'));
+
+  report(checkManifestAgainstExpected(manifest, line.entry), '构建输入（装配现场）：档位 / 工具 / skills');
+  const artifact = a.noArtifact
+    ? { reds: [], warns: ['按 --no-artifact 跳过产物核对（只核构建输入）'], oks: [] }
+    : checkArtifact({ sidecarPath: exists(a.sidecar) ? a.sidecar : null, apkPath: a.apk, ledgerPath: a.ledger, manifest });
+  report(artifact, '产物 sidecar：身份 / 包体 / 能力清单三方一致');
+
+  console.log('');
+  if (fails === 0) {
+    console.log(green('能力齐：这颗包带的档位、工具、技能与期望表一致，且 sidecar 的自证与构建输入对得上。'));
+    return 0;
+  }
+  console.log(red(`能力不齐：${fails} 项红 —— 这一轮不许上岗（构建入口会把它移进 quarantine，不会 rm）`));
+  return 1;
+}
+
+process.exit(main());

@@ -27,6 +27,10 @@ MB_ID_RE='^[0-9a-fA-F]{7,40}-[0-9]{12}$|^unknown-[0-9]{12}$'
 # 但本值只进 debug 变体（release 恒为 flutter.versionCode），走 adb 侧载，不碰 Play。
 MB_VERSION_CODE_MAX="${MB_VERSION_CODE_MAX:-2147483647}"
 MB_TZ="${MB_TZ:-Asia/Shanghai}"
+# 被 source 的库也要知道仓库根在哪：`agent_build.sh` 会为了 flutter build 把 PWD 切到 src/app，
+# 那时靠 `$PWD/scripts/...` 去找能力清单脚本必然找不到（找不到我把它判成红，不会装绿，但那是一次白红）。
+: "${MB_PROJECT_ROOT:=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}"
+export MB_PROJECT_ROOT
 
 # ── aapt 定位 ────────────────────────────────────────────────────────────────
 # 原脚本只找 `aapt` / `aapt2` / `$ANDROID_HOME/build-tools/aapt` —— 后两条在本机根本不存在
@@ -169,9 +173,13 @@ mb_ledger_seal() {  # 出包成功后把 sha256 落到 ledger（作为"这颗包
 }
 
 # ── sidecar：产物的自我证明 ───────────────────────────────────────────────────
-# sidecar 与 apk 同目录同名 + `.manifest.json`。**五项必备**：sha256 / versionName / package / mtime / gitHead。
+# sidecar 与 apk 同目录同名 + `.manifest.json`。**六项必备**：sha256 / versionName / package / mtime / gitHead
+# ＋ **capability（能力清单，2026-12-01 加的第六项）**：它回答的是老板那句
+# 「智能体、复刻的能力为什么经常打包还会丢」—— 前五项只能证明"这颗包是我编的、没被人换过"，
+# 证不了"这颗包带了哪些能力"。能力清单由 `scripts/verify_capability_manifest.mjs --emit` 从**构建输入**算出来
+# （档位 / 工具 / skills，一律不读 UI），写进 sidecar，装包侧与闸门再拿当下的构建输入对账。
 # 装包侧按它核验 —— "文件名对不上内容"（今天真发生过）从此是机检项，不是靠人盯。
-MB_SIDECAR_FIELDS="sha256 versionName versionCode package mtime gitHead builtAt epochMinute builder apk size"
+MB_SIDECAR_FIELDS="sha256 versionName versionCode package mtime gitHead capability builtAt epochMinute builder apk size"
 
 mb_sidecar_path() { echo "$1.manifest.json"; }
 
@@ -195,6 +203,8 @@ mb_write_sidecar() {
   "builtAt": "$(mb_json "${MB_SC_BUILT_AT:-}")",
   "builder": "$(mb_json "${MB_SC_BUILDER:-scripts/agent_build.sh}")",
   "appIdSuffix": "$(mb_json "${MB_SC_SUFFIX:-}")",
+  "capability": ${MB_SC_CAPABILITY_JSON:-null},
+  "capabilitySource": "$(mb_json "${MB_SC_CAPABILITY_SOURCE:-scripts/verify_capability_manifest.mjs --emit（从构建输入算，不读 UI）}")",
   "identityRule": "versionCode=epochMinute=minutesSinceUnixEpoch; versionName=gitShort-yyyyMMddHHmm(Asia/Shanghai); 同一 M 派生，恒等式 versionCode*60==epoch(versionName 戳)"
 }
 EOF
@@ -226,6 +236,54 @@ PY
   else
     sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$sc" | head -1
   fi
+}
+
+# ── 能力自证（2026-12-01）：sidecar 里必须带 capability 块，且与构建输入算出的清单一致 ──
+# 为什么归到归属判定里：老板要的是"这颗包到底带没带这些能力"在**打包那一刻**就机检得出来。
+# 一颗没有 capability 块的包，就算 sha / 包名 / versionName 全对，也只证明了"是我编的"，
+# 没证明"带了什么"—— 而 15:02 与"旧 40 分钟那颗"两次事故共同说明：**看着像自己人、内容却是旧的**，
+# 只靠身份项是拦不住的。判 foreign 的后果是移进 quarantine（永不 rm），不是删。
+mb_sidecar_has_field() {  # <sidecar> <key> → 0/1
+  local sc="$1" key="$2"
+  [ -f "$sc" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$sc" "$key" <<'PY'
+import json,sys
+try:
+    d=json.load(open(sys.argv[1],encoding='utf-8'))
+except Exception:
+    sys.exit(1)
+v=d.get(sys.argv[2])
+sys.exit(0 if isinstance(v,dict) and v else 1)
+PY
+  else
+    grep -q "\"$key\"[[:space:]]*:[[:space:]]*{" "$sc"
+  fi
+}
+
+# 出一份"构建输入侧"的能力清单 JSON（无 node 就返回 1，由调用方决定是硬失败还是放行）。
+mb_capability_emit() {
+  local node="${MB_NODE:-node}"
+  command -v "$node" >/dev/null 2>&1 || return 1
+  local script="${MB_CAPABILITY_SCRIPT:-${MB_PROJECT_ROOT:-$PWD}/scripts/verify_capability_manifest.mjs}"
+  [ -f "$script" ] || { echo "✗ 找不到能力清单脚本 $script" >&2; return 1; }
+  "$node" "$script" --emit
+}
+
+# 机检一份产物：清单缺档位 / 缺必需工具 / skills 注入为 0 / 身份不合规 → 非零。
+mb_capability_verify() {  # <apk> <期望包名> [sidecar] [ledger]
+  local node="${MB_NODE:-node}" script="${MB_CAPABILITY_SCRIPT:-${MB_PROJECT_ROOT:-$PWD}/scripts/verify_capability_manifest.mjs}"
+  local apk="$1" line="$2" sc="${3:-}" ledger="${4:-}"
+  if [ "${MB_NO_CAPABILITY_VERIFY:-0}" = "1" ]; then
+    echo "! 已按 MB_NO_CAPABILITY_VERIFY=1 **跳过**能力清单机检 —— 这一轮是【未验】，不是通过。只留给排障用。" >&2
+    return 0
+  fi
+  command -v "$node" >/dev/null 2>&1 || { echo "⚠ 没有 node，能力清单机检跑不了（这条不能当通过：只是没查）" >&2; return 127; }
+  [ -f "$script" ] || { echo "✗ 找不到能力清单脚本 $script" >&2; return 2; }
+  local args=("$script" "--apk" "$apk" "--line" "$line")
+  [ -n "$sc" ] && args+=(--sidecar "$sc")
+  [ -n "$ledger" ] && args+=(--ledger "$ledger")
+  "$node" "${args[@]}"
 }
 
 # ── 归属判定：这个 apk 到底是不是"我们这条线刚编出来的那一颗" ──────────────────
@@ -281,8 +339,18 @@ mb_classify() {
     MB_OWN_REASON="sha/sidecar 自洽，但 ledger（$ledger）里没有这次构建的记录 —— 来路不明的同款包，按陌生处理"
     return 1
   fi
+  # ④ 能力自证块（2026-12-01）：没有 capability 块的产物，前五项全对也只证明"是我编的"，
+  #    没证明"带了智能体 / 复刻 / 那几把工具 / 几条技能"。裸 `flutter build` 绕过入口的产物就死在这条上。
+  if [ "${MB_ALLOW_NO_CAPABILITY:-0}" != "1" ] && ! mb_sidecar_has_field "$sc" capability; then
+    MB_OWN_VERDICT="foreign"
+    MB_OWN_REASON="包体、sidecar、ledger 三方都对，但 sidecar 里**没有 capability 块** —— 能力无从自证（裸 flutter build 或 capability 项落地之前的旧产物）。移开留证，重新走唯一入口出包；确认知道自己在干什么才用 MB_ALLOW_NO_CAPABILITY=1"
+    return 1
+  fi
   MB_OWN_VERDICT="ours"
-  MB_OWN_REASON="package/versionName 实况 == sidecar == ledger，五方一致"
+  MB_OWN_REASON="package/versionName 实况 == sidecar == ledger，且 sidecar 带能力自证块 —— 五方一致"
+  if [ "${MB_ALLOW_NO_CAPABILITY:-0}" = "1" ] && ! mb_sidecar_has_field "$sc" capability; then
+    MB_OWN_REASON="package/versionName 实况 == sidecar == ledger，但 capability 块被 MB_ALLOW_NO_CAPABILITY=1 放行掉了 —— 这一颗的能力**没验过**（是「没查」，不是「查过是绿的」），装上去之前自己心里要有数"
+  fi
   return 0
 }
 

@@ -14,6 +14,7 @@ import '../assistant/assistant_surface.dart';
 import '../auth/bind_phone_page.dart';
 import 'agent_web_search_settings.dart';
 import 'build_number.dart';
+import 'capability_selfcheck.dart';
 import 'speech_settings_page.dart';
 
 /// 我的：积分余额+每日额度 / 流水 / 服务器地址 / 清缓存 / 关于+隐私条款
@@ -352,6 +353,11 @@ class MePage extends ConsumerWidget {
               children: [BuildNumberTile()],
             ),
           ),
+          const SizedBox(height: 12),
+          // 能力自检（2026-12-01，只读）：回答「这颗包到底带没带智能体 / 复刻 / 那几把工具、
+          // 技能真注入了几条」。刻意挂在今天那两格（端侧搜索 / 构建号）下面，与「服务器地址」
+          // 等交互格隔开 —— 这一格一个开关都不改，要改开关请到上面「端侧搜索」那一格。
+          const CapabilitySelfCheckCard(),
           const SizedBox(height: 18),
           const Center(
               child: Text('MusicBox · 云端生成',
