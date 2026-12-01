@@ -16,11 +16,27 @@ import '../engine/agent_tool.dart';
 const String kMemoryWriteToolName = 'memory.write';
 const String kMemoryForgetToolName = 'memory.forget';
 
+/// `memory.write` 上屏的那一句（唯一真源，2026-12-01 复核 D2 口径）。
+///
+/// 住在这里的理由与 `library.search` / `catalog.lookup` 同一条：真跑这一步时上屏的是
+/// `tool.activityLabel`（`engine/agent_runner.dart:653` → `agent_bootstrap.dart:601`
+/// → `ui/agent_view_model.dart:1652`「label 非空优先」），界面那张 `agentHumanToolLabel`
+/// 表只对"没有引擎 label 的步骤"兜底 —— 两处各写一句，表里那句就是死字。
+/// 判词：`test/agent_activity_label_single_source_test.dart`。
+///
+/// 为什么是「**这个**偏好」而不是「你的偏好」：这个工具**一次只记一条**（见下面
+/// `description`：「一次只记一条；用户改主意了就更新同一条」），键名 + 值落的是**这一条**口味。
+/// 「我记下了你的偏好」听上去像把整个画像重写了一遍，落点不对；而且界面表里那行
+/// `memory_set`（方案 v5.5.16 抄上游 TongYi-Lite 的名字，端侧从没实现过）本来就写着同一句
+/// 「我记下了你的偏好」，两句一模一样会让读代码的人以为这两条通道是一回事。
+/// 「你的」在这里也不带信息 —— 这条通道读写的就是当前登录用户自己的画像，没有别人的偏好可言。
+const String kMemoryWriteActivityLabel = '我记下了这个偏好';
+
 /// 记下一条用户偏好（`PUT /v1/agent/memory`）。
 AgentTool buildMemoryWriteTool({required AgentMemoryStore memory, int rank = 105}) {
   return AgentTool(
     name: kMemoryWriteToolName,
-    activityLabel: '我记下了这个偏好',
+    activityLabel: kMemoryWriteActivityLabel,
     rank: rank,
     kind: AgentToolKind.propose,
     description: '当用户明确说出**只属于他本人的稳定口味**时记一条偏好'

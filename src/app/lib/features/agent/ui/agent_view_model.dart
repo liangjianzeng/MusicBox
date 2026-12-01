@@ -8,6 +8,15 @@ import '../../../core/connectivity.dart';
 import '../../create/style_options.dart';
 import '../agent_web_search.dart';
 import '../engine/agent_offline_copy.dart';
+// 步骤文案的单一真源住在**工具自己那一侧**（`tools/*.dart` 的 `k*ActivityLabel` 常量）。
+// 这边只是兜底表引用它们 —— 真跑一次工具时上屏的是 `tool.activityLabel`
+// （`engine/agent_runner.dart:653` → `agent_bootstrap.dart:601` → 本文件「label 非空优先」），
+// 表里这句只对"没有引擎 label 的步骤"兜底。两处各写一句 = 表里那句是死字 = 会说谎的展示位。
+// 判词：`test/agent_activity_label_single_source_test.dart`（`knowledge.web_search` 那条见
+// `test/agent_web_search_label_test.dart`，2026-12-01 同一口径收的口）。
+import '../tools/load_skill_tool.dart';
+import '../tools/memory_tools.dart';
+import '../tools/query_tools.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 第 0 段 · 引擎对接面（集成时**只改这一段**）
@@ -480,7 +489,14 @@ String agentHuman(String? raw) {
 /// 工具名 → 人话。界面**绝不**把引擎内部名（`music.set_card` 之类）显示给用户。
 String agentHumanToolLabel(String name) {
   const map = <String, String>{
-    'library.search': '我去曲库里找了一下',
+    // 端侧**有真工具**的行，2026-12-01 起一律引用工具那一侧的常量，本表不再自己写句子
+    // （判词 `test/agent_activity_label_single_source_test.dart`）：真跑工具时上屏的是
+    // `activityLabel`，这里另写一句就是死字 + 会说谎的展示位。
+    // 还留着自由文案的只有两类：① 端侧没有对应工具的那几行（`music.set_card` / `memory_set`
+    // 之流，历史包袱，本轮只判不动）；② 今天恰好与工具同句的几行（`job.status` / `intent.read`
+    // / `memory.forget` / `agent.ask_user` / 三条 propose…）—— 它们还没并成引用，但判词 H
+    // （真装配注册表逐个工具比 `activityLabel == 表里那句`）已经把它们钉住，谁劈成两套当场红。
+    'library.search': kLibrarySearchActivityLabel, // 刻意带「你的」：读的是用户自己的作品，与 catalog.lookup 查平台目录区分开
     // 单一真源（D2 定案）：真工具调用走的是引擎带下来的 `activityLabel`，这张表只对
     // "没有 label 的步骤"兜底 —— 过去它在这里另写了一句「我去查了一下外面的说法」，
     // 于是屏幕上一句、代码里另一句（读代码的人以为屏幕上会出现后者）。同一条通道不许
@@ -493,10 +509,19 @@ String agentHumanToolLabel(String name) {
     'memory_set': '我记下了你的偏好',
     'memory_get': '我看了看你的偏好',
     'memory_delete': '我删掉了那条偏好',
-    // `load_skill` 读的是 APK 里自带的那几份做法，一个字节都不出网 —— 标题就不许写成
-    // 一件"办成了"的事（旧文案「我翻出常用的做法」+ 状态字「办好了」是老板那句「不知所谓」
-    // 的直接来源）。真名由 [StepManualLoaded] 补上来（见 [agentManualCardText]）。
-    'load_skill': '翻出本机自带的一份做法',
+    // `load_skill` 这一行 2026-12-01 并成了工具那一句（判词 A/B/C/D）。这里**刻意保留**的分叉
+    // 不是"表 vs 工具"，而是「通用句 vs 点名句」：卡最终念的是 [agentManualCardText] 那句
+    // 「翻出《曲风配方》这份做法」，通用那句只归"还不知道是哪一份"的那一段（刚开卡 / 结果没回来 /
+    // 正文没取到 —— `engine/agent_runner.dart:696` 只在 `!result.isError` 时才补真名）。
+    // 旧注释拿"同屏三张卡念同一句 = 不知所谓"当"表里再留一句通用话"的理由，逐条已查实**不成立**：
+    //  · 份数不是三 —— 内置集 3 份（`skills/builtin_skills.dart:104/112/120`），但 2026-12-01 起
+    //    服务端下发层真合进来了（`skills/agent_skills_refresh.dart`），屏上是 N 份；
+    //  · 同屏并排要先点「看」—— 收起态只摆最近一条 (+钉住的 job)，`ui/agent_step_tile.dart:505-511`；
+    //  · 成功的卡会被逐张点名（本文件 `StepManualLoaded` 那一档），念的本来就不是同一句；
+    //  · 而「本机自带」对**服务端下发的正文**（`GET /v1/agent/skills/:name`）是假的 —— 真要说
+    //    "没出网"的地方是状态字「本机自带，没问过服务器」（`engine/agent_offline_copy.dart:58`）。
+    // 两套各管各的展示位，谁也不许把它们改成一样（判词 F/G 钉着）。
+    'load_skill': kLoadSkillActivityLabel,
     // 提问卡这一步必须有一句自己的人话：落到兜底那句「助手正在办一件事」，
     // 用户会不知道屏幕上突然出现的三张卡片是谁在问什么（§11.5：步骤要说人话）。
     'agent.ask_user': '我把要问你的事列成了选项',
@@ -504,10 +529,10 @@ String agentHumanToolLabel(String name) {
     'music.propose_card_patch': '我把这张任务单整理好了',
     'music.propose_generate': '我把这次要做的事列成清单了',
     'mv.propose_shot_rework': '我把这个镜头要改的地方写好了',
-    'catalog.lookup': '我核对了能用的说法',
+    'catalog.lookup': kCatalogLookupActivityLabel, // 「风格词」是产品对这批词条的既有统称，比「能用的说法」具体（含糊的那句已删）
     'job.status': '我看了一眼进度',
     'intent.read': '我又看了一眼那张任务单',
-    'memory.write': '我记下了你的偏好',
+    'memory.write': kMemoryWriteActivityLabel, // 「这个」= 一次只记一条；「你的偏好」那种整片画像的口吻已删
     'memory.forget': '我把那条偏好撤掉了',
   };
   for (final e in map.entries) {
@@ -519,9 +544,13 @@ String agentHumanToolLabel(String name) {
 
 /// APK 自带的那三份做法：内部名 → （人话名，它到底是干什么用的）。
 ///
-/// 内置集只有这三份（`skills/builtin_skills.dart`）。为什么要**点名 + 说用途**：
-/// 同屏三张卡都念「我翻出这套做法」，用户读完仍然不知道它翻了什么、翻了有什么用，
-/// 而它其实一个字都没出网 —— 要么别出这张卡，要么就把是哪一份、干什么用说清。
+/// 内置集只有这三份（`skills/builtin_skills.dart`；服务端还会往下发别的，所以屏上这张卡
+/// 的份数是 N 不是三，`skills/agent_skills_refresh.dart`）。为什么要**点名 + 说用途**：
+/// 结果回来之前它们念的都是同一句通用话「我翻出这套做法」，而**收起态**只摆最近一条
+/// （`ui/agent_step_tile.dart:505-511`），用户点「看」摊开就可能看到并排几张一模一样的 ——
+/// 读完仍然不知道它翻了什么、翻了有什么用。要么别出这张卡，要么就把是哪一份、干什么用说清
+/// （老板那句「不知所谓」的正解；2026-12-01 复核：旧注释说"同屏三张卡念同一句"已过期，
+/// 依据见上面 `load_skill` 那一行的注释与判词 F/G）。
 const Map<String, (String, String)> _kAgentBuiltinManuals =
     <String, (String, String)>{
   'interview-opening': ('开场三问', '按它一次问齐情绪、谁来唱、曲风'),

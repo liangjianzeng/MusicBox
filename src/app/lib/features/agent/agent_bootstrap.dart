@@ -621,7 +621,9 @@ class AgentBridgeSession
       ));
     }
     if (e is eng.AgentSkillLoaded) {
-      // 手册卡必须点得出**是哪一份**：只说「翻出本机自带的一份做法」就是老板那句「不知所谓」。
+      // 手册卡必须点得出**是哪一份**：这张卡要是永远停在通用那句「我翻出这套做法」上
+      // （= 一直没拿到真名，比如正文没取到），就是老板那句「不知所谓」—— 通用句只归
+      // "还不知道是哪一份"的那一段，见 `tools/load_skill_tool.dart` 的 kLoadSkillActivityLabel。
       // 只对紧跟着 `load_skill` 的那一条发；其余情况宁可不发，也不给一张对不上号的卡。
       final callId = _lastToolCallId;
       if (callId == null || _lastToolName != AgentRunner.loadSkillToolName) return;
