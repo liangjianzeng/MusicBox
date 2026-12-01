@@ -275,6 +275,13 @@ describe('V41 · AI 写词：界面那句「不填就由 AI 写」必须有实�
       `写词的超时（${L._test.defaultTimeoutMs()}ms）不许短于仓库给思考模型定的单轮 LLM 超时`
       + `（config.llmTimeoutMs=${cfg.llmTimeoutMs}ms，2026-11-23 就因推理耗时从 20s 上调过）。`
       + '设回 30s 的后果是：真机上 AI 写词永远不生效，而界面那句「不填就由 AI 写」还在。');
+    // 2026-12-01 小米13（98fc9410）真机二次打回：对齐到 60s 之后**还是**超时 ——
+    // 审计 `why='unavailable' detail='aborted@60000ms'`，载荷 lyrics 空、instrumental=false。
+    // 共享 vLLM 同时还跑着 replica 分析（它自己的天花板是 90s，见 prompts/replica.js:72 的实测教训）。
+    // 空闲 13~18s ≠ 排队 13~18s：写一整首能唱的词，60s 属于贴脸。这条把下限钉到 120s。
+    assert.ok(L._test.defaultTimeoutMs() >= 120000,
+      `写词超时不许低于 120s（真机 2026-12-01 实测 60s 仍被排队撞死：aborted@60000ms），`
+      + `当前=${L._test.defaultTimeoutMs()}ms`);
 
     // ① 真等，不是等两秒就放弃：慢 4s 的模型仍要把词写出来（走真实链路，命中的是本文件假 LLM）
     resetLLM({ content: goodPayload(), delayMs: 4000 });

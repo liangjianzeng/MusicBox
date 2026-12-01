@@ -88,12 +88,16 @@ function unavailableReason(e, tmo) {
 
 async function writeLyrics(f, opts) {
   const o = opts || {};
-  // 超时**不许自己拍脑袋**：8090 上是思考模型（答案整体落在 reasoning，还要给推理留 token），
-  // 仓库 2026-11-23 就因同样的原因把单轮 LLM 超时从 20s 上调到 60s（config.llmTimeoutMs）。
-  // 本模块 2026-11-30 首版写死过 30s，真机当天被 V41 的假引擎测不出来、却在真模型上稳定
-  // `why='unavailable' detail='20'`（DOMException ABORT_ERR=20）—— 一轮词要 13~18s，
-  // 而它常和 replica 分析/意图卡抢同一个 vLLM，一排队就破 30s。判词见 V41-⑦。
-  const tmo = o.timeoutMs || config.llmTimeoutMs || 60000;
+  // 超时**不许自己拍脑袋**：8090 上是思考模型（答案整体落在 reasoning，还要给推理留 token）。
+  // 踩坑记录（同一族，三次）：
+  //  · 2026-11-23 仓库把单轮 LLM 从 20s 上调到 60s（config.llmTimeoutMs）；
+  //  · 2026-11-30 本模块首版写死 30s → 真机 K90 稳定 `detail='20'`（ABORT_ERR），假引擎测不出来；
+  //  · 2026-12-01 小米13（98fc9410）对齐到 60s 之后**仍然**被真机打回 `aborted@60000ms`：
+  //    共享 vLLM 上同一时刻还跑着 replica 分析（同一天它自己也撞了 90s 天花板，见 prompts/replica.js:72
+  //    那条"60s 贴脸超时"的实测教训）。空闲时一轮词 13~18s，排队时 60s 就是贴脸。
+  // 所以取 max(仓库值, 120s)：这是**写一整首能唱的词**，不是分类；宁可多等，不许白做。
+  // 判词 V41-⑦ 把这个数值钉住（低于 120s 直接红）。
+  const tmo = o.timeoutMs || Math.max(config.llmTimeoutMs || 60000, 120000);
   let raw;
   try {
     raw = await P.chatCompletion(
@@ -128,5 +132,5 @@ module.exports = {
   writeLyrics,
   // defaultTimeoutMs 暴露出来是给 V41-⑦ 钉的：本模块的等待时长必须跟着"思考模型"那条
   // 已经踩过坑的数走（config.llmTimeoutMs），不许再退回拍脑袋的 30s。
-  _test: { gate, clean, userText, SECTION_RE, unavailableReason, defaultTimeoutMs: () => config.llmTimeoutMs || 60000 },
+  _test: { gate, clean, userText, SECTION_RE, unavailableReason, defaultTimeoutMs: () => Math.max(config.llmTimeoutMs || 60000, 120000) },
 };
