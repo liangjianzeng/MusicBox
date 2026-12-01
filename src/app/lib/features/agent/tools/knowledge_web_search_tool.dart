@@ -15,6 +15,7 @@
 /// 与上游漏洞对齐的一条：`isConcurrencySafe: false` —— 联网即出网副作用（方案 §3.5 ⚠️）。
 library;
 
+import '../agent_web_search.dart';
 import '../engine/agent_guardrails.dart';
 import '../engine/agent_tool.dart';
 import '../engine/agent_transport.dart';
@@ -200,7 +201,9 @@ AgentTool buildKnowledgeWebSearchTool({
 }) {
   return AgentTool(
     name: kWebSearchToolName,
-    activityLabel: '我去查了一下资料',
+    // 单一真源：这句人话定义在 `agent_web_search.dart` 的 [kWebSearchActivityLabel]，
+    // 界面那张兜底对照表引用的是同一个常量（D2 定案，别在这里另写一套）。
+    activityLabel: kWebSearchActivityLabel,
     rank: options.rank,
     kind: AgentToolKind.readOnly,
     description: '查一下公开网页上的资料，用来确认事实、补充背景。'

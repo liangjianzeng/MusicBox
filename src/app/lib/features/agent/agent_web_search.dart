@@ -57,6 +57,22 @@ const String kAgentWebSearchNoteCopy = '打开后，我们只会把要查的关�
 /// 它现在就是打不开，得由后台开（真值口径：没有依据说能，就照实说不能）。
 const String kAgentWebSearchServerOffCopy = '这条通道目前由后台统一关闭，暂时打不开。';
 
+/// 这一步上屏的那句人话（2026-12-01 D2 定案：**一条通道一个字符串，单一真源**）。
+///
+/// 为什么这句话必须住在这里、而且只住一处：它过去被写了两遍 —— 工具本体
+/// （`tools/knowledge_web_search_tool.dart` 的 `activityLabel`）一句，界面那张兜底
+/// 对照表（`ui/agent_view_model.dart` 的 `agentHumanToolLabel`）另一句。真机
+/// （小米13 `98fc9410`，`tmp/evidence/mi13-latch/G06_steps_crop.png`）上走真工具调用时，
+/// 链路是 `agent_runner.dart` 把 `tool.activityLabel` 交给 `AgentToolStarted.userLabel`
+/// → `agent_bootstrap.dart` 原样填进 `AgentToolCall.label` → `agent_view_model.dart`
+/// 「label 非空优先」，于是**对照表里那句对真工具调用根本到不了屏幕**：屏幕念「我去查了一下
+/// 资料」，代码里却写着「我去查了一下外面的说法」。一个展示位两套话，就是"会说谎的展示位"
+/// 的形状 —— 读代码的人以为屏幕上会出现后者，而它永远不出现。
+///
+/// 现在两条通道（工具自带的、兜底对照表的）都引用这一个常量：改这句话只有这一处可改，
+/// 也不许在这里长出第三种措辞。语义仍是"查了一下资料"这一档（不承诺查到了什么）。
+const String kWebSearchActivityLabel = '我去查了一下资料';
+
 /// 三个状态字（刻意各不相同，同义重复等于没说）。
 const String kAgentWebSearchStateOn = '已打开';
 const String kAgentWebSearchStateOff = '未打开';

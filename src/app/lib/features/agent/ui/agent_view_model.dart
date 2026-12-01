@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/state.dart';
 import '../../../core/connectivity.dart';
 import '../../create/style_options.dart';
+import '../agent_web_search.dart';
 import '../engine/agent_offline_copy.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -480,7 +481,11 @@ String agentHuman(String? raw) {
 String agentHumanToolLabel(String name) {
   const map = <String, String>{
     'library.search': '我去曲库里找了一下',
-    'knowledge.web_search': '我去查了一下外面的说法',
+    // 单一真源（D2 定案）：真工具调用走的是引擎带下来的 `activityLabel`，这张表只对
+    // "没有 label 的步骤"兜底 —— 过去它在这里另写了一句「我去查了一下外面的说法」，
+    // 于是屏幕上一句、代码里另一句（读代码的人以为屏幕上会出现后者）。同一条通道不许
+    // 有两套话，所以这里引用工具用的那一个常量。
+    'knowledge.web_search': kWebSearchActivityLabel,
     'music.set_card': '我把你的想法记进卡里',
     'music.set_title': '我改好了标题',
     'music.adjust_params': '我调了要用的说法',
