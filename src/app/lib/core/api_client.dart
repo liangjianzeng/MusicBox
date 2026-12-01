@@ -280,6 +280,29 @@ class ApiClient {
   /// 不许把 null 折算成"开着"，也不许折算成"服务端说关"——两者都是"没有依据"）。
   Map? get lastAppConfig => _lastAppConfig;
 
+  /// **可达性探针**：一次真实、无鉴权、便宜的只读请求，只为回答"服务器此刻到底通不通"。
+  ///
+  /// 为什么要有（2026-12-01 小米13 闩锁现场：TCP 还在 ESTAB、`/healthz` 还 ok，屏上却一路
+  /// 「此刻连不上」并且拒绝干活）：判据翻回在线的唯一入口是"有人发了一次真请求并且成功"，
+  /// 而离线那一刻智能体页的发送恰恰被闸口挡住了 —— 没人发，就永远没有"一次成功"。
+  /// 三条讲究，一条都不许改回去：
+  ///  · **必须走 [_dio]**。翻判据的是它的 `onResponse` 拦截器（`onCallSuccess`）。另起一颗
+  ///    `Dio` 就等于凭空造第二颗真源：那颗说"通了"、App 自己的流量却还打不通，正是横幅与
+  ///    实况各说各话的那一种病。这里因此**只负责发一发**，成功失败都不在这儿下结论。
+  ///  · 打 [_kProbePath]（契约里的无鉴权只读口，跟 `apiRoot` 前缀走）。**不打带鉴权的口**：
+  ///    拿旧令牌探新地址会一路 401 被吞掉，那是 `state.dart` 里"令牌与地址必须同源"那条老坑。
+  ///  · 超时给得短（2s）。探针是给"人还站在屏幕上等"用的，不许把发送按钮拖成 10 秒转圈；
+  ///    真连不上时它 2s 就回来，界面上该出现的离线卡照样出现 —— **诚实一分不减**。
+  static const String _kProbePath = '/v1/app/config';
+
+  Future<void> reachabilityProbe() async {
+    await _dio.get<dynamic>(_kProbePath, options: Options(
+      connectTimeout: const Duration(seconds: 2),
+      sendTimeout: const Duration(seconds: 2),
+      receiveTimeout: const Duration(seconds: 2),
+    ));
+  }
+
   Future<Job> job(String id) async =>
       Job.fromMap(await _do(() => _dio.get('/v1/jobs/$id')) as Map);
 

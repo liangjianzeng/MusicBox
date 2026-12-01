@@ -916,6 +916,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     AgentTicketGateway? tickets,
     StyleCatalog? styleCatalog,
     bool Function()? isOnline,
+    Future<void> Function()? reachabilityProbe,
     AgentJobWatch? jobWatch,
     Duration jobPollEvery = const Duration(seconds: 5),
     int jobPollMax = 120,
@@ -925,6 +926,7 @@ class AgentUiController extends StateNotifier<AgentUiState> {
         _tickets = tickets,
         _catalog = styleCatalog ?? StyleCatalog.fallback,
         _isOnline = isOnline ?? _alwaysOnline,
+        _reachabilityProbe = reachabilityProbe,
         _jobWatch = jobWatch,
         _jobPollEvery = jobPollEvery,
         _jobPollMax = jobPollMax,
@@ -953,6 +955,18 @@ class AgentUiController extends StateNotifier<AgentUiState> {
   /// 断网 100% 失败，却照旧给一个能打的输入框 + 一张绿卡，那就是"演"（离线整改 §六.2）。
   final bool Function() _isOnline;
 
+  /// 离线时的**当场复核**通道（装配层注入 `ConnectivityNotifier.probeNow`）。
+  ///
+  /// 为什么闸门抬起之前要先敲一次门：`_isOnline()` 读的是**上一次流量的结果**，不是此刻的实况。
+  /// 服务端活过来之后，只要没人再发请求，那个读数就永远停在"连不上"—— 而"离线时不进引擎"
+  /// 这条本意是好（省掉一次注定失败的往返）的闸口，恰好把唯一能翻回在线的那一发请求也拦了。
+  /// 真机上这就是「服务端明明活着，屏上却一路『此刻连不上』并且拒绝干活」的收口处。
+  ///
+  /// 三条不许：复核走的仍是**同一颗真源**（一次真请求成功 ⇒ 拦截器 `markOnline`），
+  /// 端侧不自己宣布在线；真死着的时候这一发照样不通 ⇒ 照旧走离线那一屏，诚实一分不减；
+  /// 单飞与节流在探针那头，连点打不出风暴。null = 没接线（单测）⇒ 行为与今天完全一致。
+  final Future<void> Function()? _reachabilityProbe;
+
   /// 在连的服务器地址（`configProvider.baseUrl`）。离线卡上要原样念出来排障用。
   final String baseUrl;
 
@@ -973,6 +987,32 @@ class AgentUiController extends StateNotifier<AgentUiState> {
       return _isOnline();
     } catch (_) {
       return true;
+    }
+  }
+
+  /// 判据正说"连不上"时，先去敲一次门（一次真请求），别拿一次旧读数把用户堵死。
+  ///
+  /// 只做"问一句"这一件事：**通不通不由这里判**。真请求成功 ⇒ 既有拦截器把真源翻回在线，
+  /// `_online()` 自然就说真话；不通 ⇒ 什么都不发生，调用方照旧走离线那一屏。
+  /// 超时兜的是一个挂在半空的探针不许把发送按钮变成转圈（真连不上时它 2s 就回来了）。
+  Future<void> _recheckConnectivity() async {
+    final p = _reachabilityProbe;
+    if (p == null) return;
+    try {
+      await p().timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // 敲不开门就是没通：什么都不说，交给下面的闸口说实话。
+    }
+  }
+
+  /// 真源翻回在线 ⇒ 把这张「此刻连不上」的卡收掉（由 `agentUiProvider` 的 `ref.listen` 调）。
+  ///
+  /// **只许撤卡，反向一概不做**：这张卡只由"真发不出去"点亮（闸口挡住、或传输层报回真失败）。
+  /// 若这里允许凭空点亮离线卡，界面上就多出一颗能自己判离线的第二真源 —— 那正是这轮要拆的东西。
+  /// 撤卡也不算"演在线"：判据刚拿到过一次真请求成功，"连不上"那句话已经不是事实了。
+  void onConnectivityRestored() {
+    if (state.offline) {
+      state = state.copyWith(offline: false, clearOfflineServerUrl: true);
     }
   }
 
@@ -1235,10 +1275,18 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     if (echoUser) _push(AgentEntryRole.user, t);
     _lastUserText = t;
 
-    // ── 离线闸（2026-11-28 离线整改 §六.2）────────────────────────────────
+    // ── 离线闸（2026-11-28 离线整改 §六.2；2026-12-01 补"抬闸前先敲门"）─────────
     // 离线时智能体**没有任何本地能力**：唯一的出口是服务端那一跳，断网 100% 失败。
     // 不进引擎 = 省掉一次注定失败的往返、以及一张凭空点绿的卡；
     // 不吞字 = 原话留在 lastFailedText + 输入框里；给出路 = 「重试」这颗钮 + 那张离线卡。
+    //
+    // 但闸门读的是**上一次流量的结果**，不是此刻的实况：服务端活过来之后，如果没人再发请求，
+    // 它一路都是"连不上"，于是这句话会变成谎报，而且这条闸恰好把唯一能翻回在线的请求也拦了
+    // （真机小米13：`ss -tn` 还在 ESTAB、`/healthz` 还 ok，屏上却一路「此刻连不上」）。
+    // 所以抬闸之前先花一发真请求问一句真源 —— 通不通仍由真源说，这里不自己判。
+    if (!_online()) {
+      await _recheckConnectivity();
+    }
     if (!_online()) {
       _push(AgentEntryRole.notice, kAgentOfflineKeptDraft);
       state = state.copyWith(
@@ -1359,6 +1407,10 @@ class AgentUiController extends StateNotifier<AgentUiState> {
     // 离线时这颗钮点下去**办不成任何事**（出票、派单全在服务端）。那就明说没发出去，
     // 并且不许把"拍过板"这件事偷偷记下来 —— 否则恢复在线后那一趟会拿着一次
     // 用户根本没真正按成的授权直接开工。
+    // 与 `send()` 同一套：**抬闸前先敲一次门**（判据是旧读数，服务端活过来这件事它自己不知道）。
+    if (!_online()) {
+      await _recheckConnectivity();
+    }
     if (!_online()) {
       _push(AgentEntryRole.notice, kAgentOfflineKeptDraft);
       state = state.copyWith(
@@ -2180,8 +2232,24 @@ final agentUiProvider =
         return true;
       }
     },
+    // 判据说是离线时的当场复核（一次真请求，仍由那颗真源自己翻状态）。
+    // 不接这一位，闸口就只认"上一次流量的结果"，服务端活了也出不来（见 `_reachabilityProbe`）。
+    reachabilityProbe: () {
+      try {
+        return ref.read(connectivityProvider.notifier).probeNow();
+      } catch (_) {
+        return Future<void>.value();
+      }
+    },
     baseUrl: serverUrl,
   );
+  // 真源翻回在线 ⇒ 这张「此刻连不上」的卡当场收掉（它说的是"连不上"，判据已经不说这句话了，
+  // 留着就是两处各判一次 —— 顶部横幅下去了、页里还挂着红卡，正是真机那一屏自相矛盾的样子）。
+  // 用 `ref.listen` 而不是 `ref.watch`：判据翻转**不许**把控制器整份重建（那会清空聊天流，
+  // 2026-11-28 小米13 实锤；`ref.listen` 在 provider 创建期就是干这个的）。
+  ref.listen(connectivityProvider, (prev, next) {
+    if (prev == false && next) controller.onConnectivityRestored();
+  });
   // `ref.listen` 不触发本 provider 重算：只把晚到的风格目录换进控制器手里。
   // 目录只影响出票时的风格词校验（不是屏上呈现），晚几秒到位没有后果；
   // 拿整片聊天流去换一份目录，才是事故本体。

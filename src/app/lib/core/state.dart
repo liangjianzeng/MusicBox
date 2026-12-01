@@ -54,6 +54,10 @@ final apiClientProvider = Provider<ApiClient>((ref) {
   final conn = ref.read(connectivityProvider.notifier);
   client.onCallSuccess = conn.markOnline;
   client.onNetworkError = () => conn.markOffline();
+  // 自愈探针接线（2026-12-01 小米13 闩锁现场）。**判据本身一个字没改**：翻回在线仍然只有
+  // "一次真请求成功"这一条路（就是上面那行 `onCallSuccess`）—— 这里只是保证离线期间
+  // 还有人去走那条路，否则离线闸把智能体页的流量掐死之后，谁都不会再发那一发。
+  conn.probe = () => client.reachabilityProbe();
   client.onAuthExpired = () async {
     // 顺序很重要：**先拿同一条 device_key 去换回原来的号**，成功了才覆盖 token。
     // 旧写法先 clearTokens() 再 mint —— 等于先把自己的身份凭证销毁，再指望服务端认得你；
