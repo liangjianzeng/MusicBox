@@ -41,6 +41,11 @@ const config = {
   senseVoiceUrl: envStr('MB_SENSEVOICE_URL', 'http://127.0.0.1:8191'),
   llmTimeoutMs: envInt('MB_LLM_TIMEOUT_MS', 60000),                 // 单轮 LLM 超时（思考模型推理耗时，2026-11-23 由 20s 上调）
   llmRetries: envInt('MB_LLM_RETRIES', 1),                          // 失败重试次数
+  // —— 共享 vLLM「慢」这一族的闸（契约 v5.12；实测见 prompts/intent.js 出口注释）——
+  // 三条都是**调用时**读（不是启动时快照）：判词与运维都能在运行中改，便于按现场调。
+  llmMaxConcurrent: envInt('MB_LLM_MAX_CONCURRENT', 4),             // 同时打在理解服务上的路数上限。0/负数=不限（保留旧行为）
+  llmQueueWaitMs: envInt('MB_LLM_QUEUE_WAIT_MS', 20000),            // 排队等不到就快失败给兜底，别把用户钉在界面上等满超时
+  llmCheapTimeoutMs: envInt('MB_LLM_CHEAP_TIMEOUT_MS', 15000),      // 无思考那一档（封闭词表映射）的单轮超时，实测中位 2~5s
   // —— 积分口径（CONTRACTS §1）——
   credits: {
     daily_free: envInt('MB_CREDIT_DAILY_FREE', 50),   // 每日免费，不结转

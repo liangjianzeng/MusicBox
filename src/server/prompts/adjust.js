@@ -85,7 +85,11 @@ async function parseAdjust(text, base) {
     const raw = await intentPrompt.chatCompletionWithRetry([
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: `当前参数：bpm=${(base && base.bpm) || '未设'}，sec=${(base && base.sec) || '未设'}。调整诉求：${t}` },
-    ]);
+    ], null, {
+      // 「副歌别太吵」这类诉求映射到 bpm/sec 两个数字上：封闭集，且下面 llmToDelta 还要再校验一遍，
+      // 想多了不多给分只多排队（实测映射类关思考 6.8s→2.7s）。契约 v5.12.1
+      kind: 'adjust.parse', thinking: false,
+    });
     const json = intentPrompt.extractJson(raw);
     const viaLlm = llmToDelta(json, base);
     if (viaLlm) return viaLlm;

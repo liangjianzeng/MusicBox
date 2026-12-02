@@ -98,34 +98,51 @@ async function writeLyrics(f, opts) {
   // 所以取 max(仓库值, 120s)：这是**写一整首能唱的词**，不是分类；宁可多等，不许白做。
   // 判词 V41-⑦ 把这个数值钉住（低于 120s 直接红）。
   const tmo = o.timeoutMs || Math.max(config.llmTimeoutMs || 60000, 120000);
-  let raw;
-  try {
-    raw = await P.chatCompletion(
-      [{ role: 'system', content: SYSTEM }, { role: 'user', content: userText(f || {}) }],
-      tmo,
-    );
-  } catch (e) {
-    // 审计里要能一眼看出"是等死了还是根本没连上"——写成一串数字害我排了两轮真机
-    if (o.log) o.log('unavailable', unavailableReason(e, tmo));
-    return null;                       // 理解服务不可达：诚实退让，不拖垮出歌
+  // 便宜那一档（无思考）给的预算：实测中位 5.2s，但闸排队的时间也算在这一档里，留富余
+  const cheapTmo = o.cheapTimeoutMs || Math.max((config.llmCheapTimeoutMs || 15000) + 10000, 25000);
+  const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: userText(f || {}) }];
+  // **两档兜底**：先让思考模型好好写（质量优先），它等死了 / 上游炸了 / 队都排不上 / 吐的是废词，
+  // 就用「不思考」那一档再要一次（2026-12-02 实测中位 5.2s，抽检照样含 [Verse]/[Chorus]）。
+  // 为什么值得再要这一趟：2026-12-01 小米13 真机上思考档被共享 vLLM 排队撞死在超时上，用户拿到的是
+  // 空词 + 一首没人唱的歌，而界面那句承诺是「不填就由 AI 按这份风格画像自动写词」——
+  // **宁要一版 5 秒出来的能唱的词，不要一次体面的降级。**（审计用 fast 字段把两档分开，不许混报）
+  const tiers = [{ thinking: true, tmo }, { thinking: false, tmo: cheapTmo }];
+  let out = null;
+  let why = 'unavailable';
+  let detail = null;
+  for (const tier of tiers) {
+    const tag = tier.thinking ? '' : '@cheap';
+    let raw;
+    try {
+      raw = await P.chatCompletion(messages, tier.tmo, { kind: 'lyricist', thinking: tier.thinking });
+    } catch (e) {
+      // 审计里要能一眼看出"是等死了还是根本没连上"——写成一串数字害我排了两轮真机
+      why = 'unavailable'; detail = unavailableReason(e, tier.tmo) + tag;
+      continue;
+    }
+    let lyrics = null;
+    let title = '';
+    const parsed = P.extractJson(raw);
+    if (parsed && typeof parsed === 'object') {
+      lyrics = gate(parsed.lyrics);
+      title = String(parsed.title || '').trim().slice(0, 40);
+    }
+    if (!lyrics) lyrics = gate(raw);     // 模型直接吐裸文本也给一次机会
+    if (!lyrics) { why = 'malformed'; detail = 'no usable lyrics' + tag; continue; }
+    // 机器写的词也要过人的词库：命中就地作废（不许把整次出歌打成 400，那是用户没犯的错）
+    try {
+      rules.moderateFields([lyrics, title]);
+    } catch (e) {
+      why = 'moderation_block'; detail = 'hit lexicon' + tag; continue;
+    }
+    out = { title, lyrics, fast: tier.thinking === false };
+    break;
   }
-  let lyrics = null;
-  let title = '';
-  const parsed = P.extractJson(raw);
-  if (parsed && typeof parsed === 'object') {
-    lyrics = gate(parsed.lyrics);
-    title = String(parsed.title || '').trim().slice(0, 40);
+  if (!out) {
+    if (o.log) o.log(why, detail);
+    return null;                       // 两档都拿不到词：诚实退让，让执行器那条 v40 护栏兜底
   }
-  if (!lyrics) lyrics = gate(raw);     // 模型直接吐裸文本也给一次机会
-  if (!lyrics) { if (o.log) o.log('malformed'); return null; }
-  // 机器写的词也要过人的词库：命中就地作废（不许把整次出歌打成 400，那是用户没犯的错）
-  try {
-    rules.moderateFields([lyrics, title]);
-  } catch (e) {
-    if (o.log) o.log('moderation_block');
-    return null;
-  }
-  return { title, lyrics };
+  return out;
 }
 
 module.exports = {

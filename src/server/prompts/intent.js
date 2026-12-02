@@ -4,6 +4,7 @@ const config = require('../config');
 const U = require('../core/util');
 const M = require('../core/modelnodes');
 const dict = require('./dictionary');
+const store = require('../core/store');   // 只为 `llm.call` 审计：慢在哪一档，得有数
 
 const SYSTEM_PROMPT = [
   '你是音乐创作意图编译器。根据用户的语音转写或图像场景描述，产出一张 IntentCard。',
@@ -98,37 +99,139 @@ function withOutputRules(messages) {
 
 // —— OpenAI 兼容单端点调用（DGX 托管多模态，文本+图像同一 /chat/completions）——
 // 端点/模型名走运行时节点解析（后台可配，不写死）；空表或节点失效时回退 config 默认值。
-async function chatCompletion(messages, timeoutMs) {
+//
+// 这是**全仓唯一出口**（MV 助手 / L2 编译 / 审片 / 意图卡 / 写词 / 风格归纳 14 个调用点都从这儿出去），
+// 所以「共享 vLLM 慢」这一族只有这一处治得动。2026-12-02 实测（tmp/llm_thinking_probe.py，同一 prompt、
+// 思考开/关各跑 3 次，机器空闲时段）：
+//   封闭词表映射：思考开 中位 6.8s（reasoning 中位 471 字）→ 思考关 中位 2.7s（reasoning 归零），抽检都合格
+//   写一整首词：  思考开 中位 16.5s（reasoning 中位 748 字）→ 思考关 中位 5.2s，抽检两档都含 [Verse]/[Chorus]
+//   并发 4 路一起打进去墙钟 13s —— **瓶颈不是吞吐，是每条请求自己要吐多少思考 token、以及在别人后面排多久**
+//   （真机 2026-12-01 小米13：同一入口排队时把 60s 天花板直接撞死，见契约 v5.11.8）
+// 出口因此管三件事，谁都不许绕过去自己拍脑袋：
+//   ① 任务自己声明要不要思考：封闭词表映射关掉（2~3 倍），创作类留着（质量优先）；
+//   ② 并发闸 + 排队上限：挤爆时**快失败**让上层立刻走兜底，而不是把用户钉在界面上等满 120s
+//      再给他一个"理解服务没走通"的降级结果 —— 宁快失败，不慢降级；
+//   ③ 每次调用落 `llm.call` 审计（耗时/排队时长/思考档/是否重试/为什么失败）：以后调超时看数，
+//      不再靠真机碰运气（这一族已经付过三次学费：20s→60s、30s→60s、60s→120s）。
+const LLM_QUEUE_FULL = 'LLM_QUEUE_FULL';
+let llmInflight = 0;
+const llmWaiters = [];
+
+// 闸的参数**调用时**读，不是启动时快照：判词与运维都能在运行中改（config 是普通对象）。
+function llmMaxConcurrent() {
+  const n = Number(config.llmMaxConcurrent);
+  return Number.isFinite(n) && n > 0 ? n : Infinity;   // 0/负数 = 不限路数（保留加闸之前的行为）
+}
+function llmQueueWaitMs() {
+  const n = Number(config.llmQueueWaitMs);
+  return Number.isFinite(n) && n >= 0 ? n : 20000;
+}
+
+// 拿到一个槽 = 返回**排队等了多久**（ms）。排不上就带 LLM_QUEUE_FULL 快失败，绝不无限等。
+function acquireSlot() {
+  if (llmInflight < llmMaxConcurrent()) { llmInflight++; return Promise.resolve(0); }
+  return new Promise((resolve, reject) => {
+    const w = { resolve, reject, t0: Date.now(), timer: null };
+    w.timer = setTimeout(() => {
+      const i = llmWaiters.indexOf(w);
+      if (i < 0) return;                       // 刚好在这一刻被放行，别重复处理
+      llmWaiters.splice(i, 1);
+      const e = new Error('理解服务排队超过 ' + llmQueueWaitMs() + 'ms 未轮到（'
+        + (llmInflight + llmWaiters.length) + ' 路在抢同一个理解服务）');
+      e.code = LLM_QUEUE_FULL;
+      reject(e);
+    }, llmQueueWaitMs());
+    llmWaiters.push(w);
+  });
+}
+function releaseSlot() {
+  llmInflight--;
+  const w = llmWaiters.shift();                // 超时走掉的那些已经在自己的 timer 里摘干净
+  if (w) { clearTimeout(w.timer); llmInflight++; w.resolve(Date.now() - w.t0); }
+}
+
+// 请求体单独抽出来：这是"思考到底关没关"唯一的物证，判词 V42-① 直接盯它，不走网络。
+function buildBody(node, messages, o) {
+  const opts = o || {};
+  const thinking = opts.thinking !== false;              // 默认开：既有 14 个调用点行为一字不变
+  const maxTokens = Number(opts.maxTokens) || (thinking ? 3000 : 1200);
+  const body = {
+    model: node.engine || config.llmVlmModel,
+    messages,
+    temperature: opts.temperature == null ? 0.3 : opts.temperature,
+    // 思考模型（qwen38-fp4）答案可能整体落在 reasoning，max_tokens 须给推理留量；无思考时 1200 足够
+    max_tokens: maxTokens,
+    stream: false,
+  };
+  // 本文件 chatToolCall 那条注释里的实测结论：vLLM 上只有 chat_template_kwargs.enable_thinking
+  // 真能把 reasoning 归零 —— 只把 temperature 调低、或在 prompt 里写"别想"都不算关。
+  if (!thinking) body.chat_template_kwargs = { enable_thinking: false };
+  return body;
+}
+
+async function chatCompletion(messages, timeoutMs, opts) {
+  const o = opts || {};
   const node = M.resolveNode('llm') || { endpoint: config.llmVlmUrl, engine: config.llmVlmModel };
   const url = String(node.endpoint).replace(/\/$/, '') + '/chat/completions';
-  const tmo = timeoutMs || config.llmTimeoutMs;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), tmo);
+  const thinking = o.thinking !== false;
+  // 无思考那一档不必给思考的预算：实测中位 2~5s，再等就是排队，而排队该由闸来说话
+  const tmo = timeoutMs || (thinking ? config.llmTimeoutMs : (config.llmCheapTimeoutMs || 15000));
+  const body = buildBody(node, messages, o);
+  const t0 = Date.now();
+  let queueMs = 0, got = false, ok = false, why = null;
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      // 思考模型（qwen38-fp4）：答案可能整体落在 reasoning，content 为 null；max_tokens 须给推理留量
-      body: JSON.stringify({ model: node.engine || config.llmVlmModel, messages, temperature: 0.3, max_tokens: 3000, stream: false }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new U.ApiError('INTERNAL', '后台理解服务不可用(' + res.status + ')');
-    const data = await res.json();
-    const msg = data && data.choices && data.choices[0] && data.choices[0].message;
-    const text = msg && (msg.content || msg.reasoning); // 2026-11-23 实测：thinking 输出在 reasoning 字段
-    if (!text) throw new U.ApiError('INTERNAL', '后台理解服务返回为空');
-    return String(text);
+    queueMs = await acquireSlot();
+    got = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), tmo);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new U.ApiError('INTERNAL', '后台理解服务不可用(' + res.status + ')');
+      const data = await res.json();
+      const msg = data && data.choices && data.choices[0] && data.choices[0].message;
+      const text = msg && (msg.content || msg.reasoning); // 2026-11-23 实测：thinking 输出在 reasoning 字段
+      if (!text) throw new U.ApiError('INTERNAL', '后台理解服务返回为空');
+      ok = true;
+      return String(text);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    why = String((e && (e.code || e.name)) || (e && e.message) || e).slice(0, 80);
+    throw e;
   } finally {
-    clearTimeout(timer);
+    if (got) releaseSlot();
+    if (o.log !== false) {
+      try {
+        store.log('llm.call', {
+          kind: o.kind || 'anon', thinking: thinking ? 1 : 0,
+          ms: Date.now() - t0 - queueMs, queue_ms: queueMs,
+          max_tokens: body.max_tokens, ok: ok ? 1 : 0, why,
+          retried: o.retryNo ? 1 : 0, node: node.id || null,
+        });
+      } catch (e) { /* 审计不许把业务带崩 */ }
+    }
   }
 }
-async function chatCompletionWithRetry(messages, timeoutMs) {
-  try {
-    return await chatCompletion(messages, timeoutMs);
-  } catch (e) {
-    try { return await chatCompletion(messages, timeoutMs); } // 重试 1 次
-    catch (e2) { throw e; }
+async function chatCompletionWithRetry(messages, timeoutMs, opts) {
+  const o = opts || {};
+  const tries = Math.max(0, Number(config.llmRetries) || 0) + 1;
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await chatCompletion(messages, timeoutMs, Object.assign({}, o, { retryNo: i })); }
+    catch (e) {
+      last = e;
+      // 连队都排不上，就别再排第二次：快失败正是它的目的，重试只会把用户钉得更久
+      if (e && e.code === LLM_QUEUE_FULL) break;
+      if (i < tries - 1) await new Promise((r) => setTimeout(r, 800)); // 退避：给刚腾空的那一格一点时间
+    }
   }
+  throw last;
 }
 
 // —— 原生 function calling（契约 v5.5；探针实测 qwen38-fp4 原生支持 tools/tool_calls）——
@@ -474,7 +577,9 @@ async function compileIntent({ kind, input, payload }) {
     messages[0] = { role: 'system', content: messages[0].content + `\n本轮最多问 ${cap} 个澄清题；不足时宁可少问，不要凑数。` };
   }
   try {
-    const text = await chatCompletionWithRetry(messages);
+    // 关思考的底气来自下面那道 `enforce`：输出被封闭词表与字段白名单卡着，它想多了也不多给分，
+    // 只会多付思考 token（实测 6.8s→2.7s）。判词 V42-① 盯着请求体，别有人把这行"顺手改回开思考"。
+    const text = await chatCompletionWithRetry(messages, null, { kind: 'intent.compile', thinking: false });
     const json = extractJson(text);
     if (!json) throw new U.ApiError('INTERNAL', '返回格式异常');
     const card = enforce({ ...json, confidence: U.clamp(json.confidence, 0.3, 1) }, { askBudget: cap });
@@ -512,5 +617,11 @@ function genParamsFromCard(card) {
 module.exports = {
   SYSTEM_PROMPT, AGENT_OUTPUT_RULES, AGENT_RULE_MARK, unsourcedDurationClaims, withOutputRules,
   chatCompletion, chatCompletionWithRetry, chatToolCall, chatToolCallStream,
+  LLM_QUEUE_FULL,
+  // 给判词用的接缝：请求体与闸的状态是"思考关没关、有没有把用户钉住"的唯一物证
+  _test: {
+    buildBody, acquireSlot, releaseSlot, LLM_QUEUE_FULL,
+    gateState: () => ({ inflight: llmInflight, queued: llmWaiters.length }),
+  },
   extractJson, normalizeCard, enforce, fallbackCompile, compileIntent, genParamsFromCard,
 };

@@ -7,6 +7,7 @@
 'use strict';
 const P = require('./intent');        // chatCompletion / extractJson：全仓唯一 LLM 客户端入口
 const dict = require('./dictionary');
+const config = require('../config');  // 无思考那一档的超时（synthProfile 第二档）
 
 const SYSTEM = '你是"风格画像归纳器"。输入是参考曲的可观察特征（元数据、语音识别的情绪/事件、网页摘要），' +
   '输出严格 JSON（不解释、不用 Markdown 围栏）：\n' +
@@ -64,17 +65,29 @@ function closeToCatalog(raw) {
 // 注意 chatCompletion 的签名是 (messages, timeoutMs)——节点解析在它内部做，这里不传 cfg。
 async function synthProfile(facts) {
   const user = '参考曲特征：\n' + String(facts || '').slice(0, 4000) + '\n\n' + catalogText();
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // 两档兜底（契约 v5.12.2）。这里原来是 `for(attempt<2)` 里 **catch 直接 return null** ——
+  // 意思是一次网络抖动 / 一次排队就跳过第二次重试，直接让这张谱永久走规则兜底，界面上留下一句
+  // "理解服务没走通"。2026-12-01 小米13 真机就是死在这：job 从建到完 **90.015s**，正好等于下面
+  // 那条 90s 天花板，然后 catch 吞掉一切，把握 40% 的降级谱出厂。
+  // 第二档是**不思考**的封闭词表映射（2026-12-02 实测中位 2.7s，抽检合格）：词本来就由
+  // closeToCatalog 逐字校验，它想不多想也不多给分，只少付一倍以上的思考 token。
+  const tiers = [
+    { thinking: true, tmo: 90000, hint: '' },     // 思考模型对大词表 prompt 实测 ~58s：60s 贴脸超时会让真归纳白跑一次掉进规则兜底（实测教训）
+    {
+      thinking: false,
+      tmo: Math.max((config.llmCheapTimeoutMs || 15000) + 10000, 25000),
+      hint: '\n\n注意：只输出一个 JSON 对象，词必须逐字来自词表。',
+    },
+  ];
+  for (const tier of tiers) {
     try {
       const content = await P.chatCompletion([
         { role: 'system', content: SYSTEM },
-        { role: 'user', content: user + (attempt === 1 ? '\n\n注意：只输出一个 JSON 对象，词必须逐字来自词表。' : '') },
-      ], 90000); // 思考模型对大词表 prompt 实测 ~58s：60s 贴脸超时会让真归纳白跑一次掉进规则兜底（实测教训）
+        { role: 'user', content: user + tier.hint },
+      ], tier.tmo, { kind: 'replica.synth', thinking: tier.thinking });
       const raw = P.extractJson(content);
       if (raw) return closeToCatalog(raw);
-    } catch (e) {
-      return null; // 端点不可达：立即走规则兜底（LLM 是增强不是依赖，ADR-MV-9 同款纪律）
-    }
+    } catch (e) { /* 这一档没拿到就换下一档；两档都空才 return null 让规则兜底接管（LLM 是增强不是依赖） */ }
   }
   return null;
 }

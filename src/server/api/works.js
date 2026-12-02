@@ -84,7 +84,11 @@ function normalizeForIdem(user, kind, params) {
   const p = { ...params };
   delete p.idempotency_key;
   return U.sha256hex([user.id, kind,
-    String(p.prompt || '').trim(), String(p.lyrics || '').trim().slice(0, 2000),
+    String(p.prompt || '').trim(),
+    // **AI 写的词不进幂等键**：它是服务端现生成的一段文本，把它算进键里，等于给"同一件事重复提交"
+    // 开了一扇每次都能绕开幂等的逃生门 —— 2026-12-02 真实现场：端侧 30s 超时后用户再点一次，
+    // AI 换了个说法 ⇒ 键不同 ⇒ 不命中幂等 ⇒ 两单两扣。用户自己填的词必须留在键里（改词重试就是新的活）。
+    p.lyrics_by === 'ai' ? '' : String(p.lyrics || '').trim().slice(0, 2000),
     (U.toTagArr(p.tags) || []).sort().join(','), String(p.mood || '').trim(),
     p.bpm == null ? '' : p.bpm, p.sec == null ? '' : p.sec, p.count == null ? '' : p.count,
     p.persona_id || '', p.candidate_id || '', p.op || '', p.model || '',

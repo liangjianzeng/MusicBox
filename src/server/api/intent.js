@@ -484,7 +484,25 @@ async function generateFromIntent(ctx) {
 // async：要人声却没歌词时可能要等 LLM 写一轮词（契约 v5.11），三个调用方都已 await。
 async function generateIntentInternal(user, row) {
   if (row.status === 'consumed') throw new U.ApiError('BAD_REQUEST', '意图卡已使用，请重新生成');
-  if (row.status !== 'ready') throw new U.ApiError('BAD_REQUEST', '意图尚未明确，请先完成澄清');
+  if (row.status !== 'ready' && row.status !== 'dispatching') throw new U.ApiError('BAD_REQUEST', '意图尚未明确，请先完成澄清');
+  // —— 先把卡**原子占住**，再去等 AI 写词（契约 v5.12.5）——
+  // 消费标记原来落在 dispatchMusic **之后**，于是端侧那条 30s receiveTimeout 把按钮复活之后的
+  // 「再点一次」能连着过两次状态检查：两次 writeLyrics、两次 dispatchMusic，而 AI 两次写的词不同
+  // ⇒ 幂等键不同 ⇒ **两单两扣**（2026-12-02 现场，发起人原话「你改坏什么了」那一族的根）。
+  // 靠"读—等—写"堵不住，必须一条带条件的 UPDATE 抢位；抢不到就是用过/正在出歌。
+  // 兜底：占位超过 5 分钟还没落终态（进程被杀等），允许重占，不把用户永久锁死在一张卡上。
+  if (!U.allowRate('intent:gen:' + user.id, 6, 60000)) {
+    throw new U.ApiError('RATE_LIMITED', '操作过于频繁，请稍后再试');   // generate 这一条原来没有闸
+  }
+  const cutoff = new Date(Date.now() - 5 * 60000).toISOString();
+  const claimed = store.run(
+    "UPDATE intent_cards SET status='dispatching', updated_at=? WHERE id=? AND (status='ready' OR (status='dispatching' AND updated_at<?))",
+    U.nowIso(), row.id, cutoff);
+  if (!claimed || !claimed.changes) {
+    throw new U.ApiError('BAD_REQUEST', '这张卡正在出歌或已经用过，请勿重复提交');
+  }
+  const restoreCard = () => store.run(
+    "UPDATE intent_cards SET status='ready', updated_at=? WHERE id=? AND status='dispatching'", U.nowIso(), row.id);
   const card = store.intentOf(row);
   // 契约 v2.19 参数优先级：gen_params（用户显式点改）> 卡面推导 > 服务端默认
   const gp = U.jparse(row.gen_params, {}) || {};
@@ -503,6 +521,7 @@ async function generateIntentInternal(user, row) {
   // 一次出歌不许被写词打挂，也不许假装「AI 写过了」。
   let lyrics = typeof p.lyrics === 'string' ? p.lyrics.trim() : '';
   let lyricsBy = lyrics ? 'user' : null;
+  let lyricsFast = false;
   if (p.instrumental !== true && !lyrics) {
     const draft = await lyricist.writeLyrics({
       prompt: card.scene_desc || p.prompt || '',
@@ -514,11 +533,14 @@ async function generateIntentInternal(user, row) {
         why, detail: detail == null ? null : String(detail).slice(0, 120),
       }),
     });
-    if (draft) { lyrics = draft.lyrics; lyricsBy = 'ai'; }
+    if (draft) { lyrics = draft.lyrics; lyricsBy = 'ai'; lyricsFast = !!draft.fast; }
   }
   if (lyricsBy) {
+    // fast=1 = 这版词是**无思考那一档**兜出来的（共享 vLLM 挤爆时才会走到）：能用，但运营要分得开
+    // "AI 好好写的"和"抢救出来的"，否则统计上看不出理解服务今天到底行不行。
     store.log('intent.lyrics', {
       user_id: user.id, intent_id: row.id, by: lyricsBy, ok: true, chars: lyrics.length,
+      fast: lyricsBy === 'ai' ? (lyricsFast ? 1 : 0) : 0,
     });
   }
 
@@ -527,15 +549,20 @@ async function generateIntentInternal(user, row) {
     tags, bpm: p.bpm,
     sec: p.sec, instrumental: p.instrumental,
     lyrics: lyrics || undefined,   // 空串与 undefined 都要留空：执行器靠它判「到底有没有词可唱」
+    lyrics_by: lyricsBy,           // 'ai' 时不进幂等键（见 works.normalizeForIdem），AI 文本不该成为重复扣费的逃生门
     // count 只在用户显式点改过才覆盖默认——用户选 1 首就不发 3 首（计费交付一致，对齐 DEV-LADDER-PAY）
     count: gp.count == null ? config.gen.count_default : gp.count,
     // 契约 v5.7.8（复刻）：溯源随 payload 进 job，adopt 时写 works.gen_params.replica + lineage='replica'
     ...(gp.replica && typeof gp.replica === 'object' && !Array.isArray(gp.replica) ? { replica: gp.replica } : {}),
   }, gp.replica ? { reason: 'gen', lineage: { kind: 'replica' } } : { reason: 'gen' });
-  if (r.status === 202 && !r.body.idempotent) {
+  if (r.status === 202) {
+    // 拿到 202 就算用过（幂等命中也一样：它已经产出了一单活）。原来只在 !idempotent 时落 consumed，
+    // 于是幂等命中那次卡还留在 ready，用户可以拿同一张卡反复试运气。
     store.run("UPDATE intent_cards SET status='consumed', updated_at=? WHERE id=?", U.nowIso(), row.id);
     bus.intentCard(user.id, row.id, 'consumed');
     store.log('intent.generate', { user_id: user.id, intent_id: row.id, job_id: r.body.job_id });
+  } else {
+    restoreCard();   // 没派成（审核 400 之类）就把卡还给用户，别让他重新填一遍灵感
   }
   return r;
 }
