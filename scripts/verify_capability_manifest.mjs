@@ -857,6 +857,51 @@ function selfTest() {
   if (cleanPass.rc !== 0) { console.log(red('干净身份（无 -dirty、gitDirty=0）被 V4 误拦 —— 这条会把正常构建一起堵死：\n' + cleanPass.out)); return 1; }
   console.log(green('脏包被拒（红字含 MB_ALLOW_DIRTY），MB_ALLOW_DIRTY=1 放行且打了【申报】，干净包不误拦'));
 
+  // ── 档 6.5（V4 补，2026-12-02 lead 拍板「判据钉在要装的那颗包上」）───────────────────
+  //   今天实测：包是干净树编的（身份不带 -dirty），随后只改了一个**脚本**文件 ⇒ 树变脏 ⇒ 老判据把这颗
+  //   与 HEAD 逐字相同的干净包也拦在机外；人为了装机去用 MB_ALLOW_DIRTY=1，日志里就留下一条**说谎的【申报】**。
+  //   所以 V4 的豁免必须钉在包体上，三条机器查全等才放行；这里用 fixture 把每一条都单独钉住 ——
+  //   特别是「读不到 buildInputFingerprint」必须算**不相等**（读不到当相等 = 假绿）。
+  console.log(head('自检（V4 补）：豁免钉在包体 —— 身份/指纹任一条对不上就不豁免；读不到指纹算不相等'));
+  {
+    const fs2 = fs;
+    const dir = path.join(ROOT, 'tmp', 'v4gate-fixture');   // **固定目录**反复覆盖，不留一堆一次性目录
+    fs2.mkdirSync(dir, { recursive: true });
+    const mk = (name, obj) => {
+      const apk = path.join(dir, name);
+      fs2.writeFileSync(apk, 'not-a-real-apk');                       // 谓词只查文件在不在 + 读旁边 sidecar，不比字节
+      fs2.writeFileSync(`${apk}.manifest.json`, JSON.stringify(obj));
+      return apk;
+    };
+    const FPX = 'a'.repeat(64);
+    const cleanApk = mk('clean.apk', { versionName: `4f350d2·${LINE_ID}`, versionCode: 1, sha256: 'x', buildInputFingerprint: FPX });
+    const dirtyApk = mk('dirty.apk', { versionName: `4f350d2-dirty+${FPX.slice(0, 6)}·${LINE_ID}`, versionCode: 1, sha256: 'x', buildInputFingerprint: FPX });
+    const nofpApk = mk('nofp.apk', { versionName: `4f350d2·${LINE_ID}`, versionCode: 1, sha256: 'x' });
+    const wantClean = `4f350d2·${LINE_ID}`;
+    const ex = (apk, want, fp) => sh([IDENTITY_SH, 'v4-exempt', apk, want, fp], undefined, {});
+    const okExempt = ex(cleanApk, wantClean, FPX);
+    if (okExempt.rc !== 0) { console.log(red('该豁免的没豁免（干净身份 + 指纹逐字相等）—— 这条会把"脏的是脚本"继续当成"脏的是包体"，正常构建装不了：\n' + okExempt.out)); return 1; }
+    if (!/V4 豁免/.test(okExempt.out)) { console.log(red('豁免生效却没打出「V4 豁免」字样 —— 装机的人看不见判据走了哪条：\n' + okExempt.out)); return 1; }
+    const cases = [
+      ['身份带 -dirty 的身份永不豁免', ex(dirtyApk, `4f350d2-dirty+${FPX.slice(0, 6)}·${LINE_ID}`, FPX), '带 -dirty'],
+      ['指纹不等 ⇒ 不豁免（改了构建输入就得重编，别拿旧包冒充）', ex(cleanApk, wantClean, 'b'.repeat(64)), '不豁免'],
+      ['HEAD 一动 ⇒ 期望身份对不上 ⇒ 不豁免', ex(cleanApk, `9999999·${LINE_ID}`, FPX), '不豁免'],
+      ['sidecar 没有 buildInputFingerprint ⇒ **读不到算不相等**，不豁免', ex(nofpApk, wantClean, FPX), '不豁免'],
+      ['身份形状非法（没有 ·lineId）⇒ 不豁免', ex(cleanApk, '4f350d2', FPX), '不豁免'],
+    ];
+    for (const [label, r, must] of cases) {
+      if (r.rc === 0) { console.log(red(`该拒的没拒：${label} —— 豁免判据漏了，脏包能顶着"豁免"上机`)); return 1; }
+      if (!r.out.includes(must)) { console.log(red(`${label} 拒了但红字里没有「${must}」，现场看不出为什么：\n${r.out}`)); return 1; }
+    }
+    console.log(green('五条都按预期：只有"身份逐字 == 当前 HEAD 该有的干净身份 ∧ sidecar 指纹 == 本轮现算"才豁免；读不到指纹一律算不相等'));
+    // 说谎申报的正向判据在这里也钉一颗钉子：**屏上身份不带 -dirty 时，谓词不能顺手把【申报】放出来**。
+    // （申报本身由 install-allowed 那条打；这里验的是"豁免路径根本不去调它"，所以豁免生效的输出里不许出现申报字样。）
+    if (/【申报】|装的是脏包/.test(okExempt.out)) {
+      console.log(red('豁免路径里冒出了【申报】—— 屏上身份不带 -dirty 却说装的是脏包，申报在说谎（契约禁止）：\n' + okExempt.out)); return 1;
+    }
+    console.log(green('豁免路径不打【申报】—— 屏上身份不带 -dirty 时，日志不会说"装的是脏包"（【申报】不许说谎）'));
+  }
+
   // ────────────────────────────────────────────────────────────────────────────
   // 档 7 / 档 8（V3）：**per-user 判档 —— 存在性以实物为前提**（实物禁令，与 V1/V2 同级）。
   //   实物 = tmp/evidence/<机>-<身份>/dumpsys-peruser.txt（`adb … shell dumpsys package <pkg>` 原样重定向）。

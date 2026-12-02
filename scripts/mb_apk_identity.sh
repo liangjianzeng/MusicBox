@@ -403,6 +403,29 @@ mb_build_input_fingerprint_hex() { mb_build_input_fingerprint | sha256sum | awk 
 # 两条判据**任一**命中就拒装：① 本轮工作区 gitDirty≠0；② 要装的这颗身份里带 -dirty。
 # 逃生口 MB_ALLOW_DIRTY=1 必须"申报"（日志里明写这是脏包、脏在哪、凭什么放行），不许静默放行。
 # 今天那次 gitDirty=7 是另一条线的 src/server/** 在制品把树弄脏的 —— 正说明这条必须有。
+# ── V4 的"脏的是谁"分辨（唯一真源；`agent_build.sh` 的两个装包入口与 node 自测都调这一份）────────
+# 返回 0 = **要装的这颗包本身不脏**，V4 不该拦它；返回 1 = 交给 mb_assert_install_allowed 照旧判。
+#   ① 要装的这颗的身份**不带 -dirty**，且逐字等于"当前 HEAD 该有的干净身份" `<gitShort>·<lineId>`；
+#      HEAD 一动，`<gitShort>` 就对不上 ⇒ 豁免当场作废（拿旧包冒充新 HEAD 是另一码事，那一步由 sha/台账拦）；
+#   ② 它的 sidecar.buildInputFingerprint 与调用方本轮现算的指纹**逐字相等** ⇒ 工作区脏掉的那些文件一个都没进包；
+#   ③ 任一不成立（改了 lib/assets/android、pubspec、analysis_options、dart-defines、能力清单）⇒ 不豁免。
+# 为什么要有这一条（2026-12-02 实测）：包是干净树编的（身份 `4f350d2·agent`），随后只改了一个**脚本**文件，
+# 工作区变脏 ⇒ 老判据把这颗与 HEAD 逐字相同的干净包也拦在机外；而人为了装机去用 MB_ALLOW_DIRTY=1，
+# 就得到一条**说谎的【申报】**（屏幕上不带 -dirty，日志却说"装的是脏包"）。判据得钉在**要装的那颗包**上。
+# 这不是逃生口：MB_ALLOW_DIRTY 原样留着（那条才是"我知道是脏包还要装"，照旧打【申报】）。
+mb_v4_artifact_is_clean() {  # <apk> <期望的干净身份> <本轮构建输入指纹> → 0=豁免
+  local apk="${1:-}" want="${2:-}" fp="${3:-}" sc_vn sc_fp
+  [ -n "$want" ] && [ -n "$fp" ] || return 1
+  printf '%s' "$want" | grep -qE "$MB_ID_RE_CANON" || return 1   # 只认合法身份形状
+  case "$want" in *-dirty*) return 1 ;; esac                       # 带 -dirty 的身份永不豁免
+  [ -f "$apk" ] || return 1
+  sc_vn="$(mb_sidecar_get "$(mb_sidecar_path "$apk")" versionName 2>/dev/null || true)"
+  sc_fp="$(mb_sidecar_get "$(mb_sidecar_path "$apk")" buildInputFingerprint 2>/dev/null || true)"
+  [ "$sc_vn" = "$want" ] || return 1
+  [ "$sc_fp" = "$fp" ] || return 1
+  return 0
+}
+
 mb_assert_install_allowed() {  # <versionName> [gitDirty 条数] → 0=放行；2=拒装（红字已打印）
   local vn="${1:-}" dirty="${2:-0}"
   printf '%s' "$dirty" | grep -qE '^[0-9]+$' || dirty=0
@@ -1088,6 +1111,14 @@ mb_cli() {
     install-allowed)  # V4 脏包闸门（给自测/别人自查用）：<versionName> [dirty 条数]
       mb_assert_install_allowed "${1:?}" "${2:-0}"
       ;;
+      v4-exempt)     # V4 "脏的是谁"（只读，给 node 自测/别人自查用）：<apk> <期望的干净身份> <本轮指纹>
+        if mb_v4_artifact_is_clean "${1:-}" "${2:-}" "${3:-}"; then
+          echo "V4 豁免：要装的这颗（$2）身份干净，且 sidecar 构建输入指纹与本轮现算逐字相等 ⇒ 工作区脏掉的文件没进这颗包"
+          return 0
+        fi
+        echo "V4 不豁免：这颗的身份不是「$2」（或它带 -dirty / 读不出 sidecar），或它的 buildInputFingerprint 与本轮现算不等 ⇒ 照旧走脏包闸门"
+        return 1
+        ;;
     classify|verify)
       local apk="${1:?用法: mb_apk_identity.sh <classify|verify> <apk> [期望包名] [ledger] [额外ledger…]}"; shift || true
       local expect="${1:-com.musicbox.musicbox.agent}"; shift || true

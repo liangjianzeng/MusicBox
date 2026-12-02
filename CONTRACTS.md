@@ -1316,3 +1316,35 @@ v5.9.1～v5.9.5 把 UI 的账本拆了，真机 K90 上模型仍在回复里说�
 | **`--force-revision` 退回原位** | 有了本条，"内容变了而身份没变"这个场合**不该再出现** ⇒ `--force-revision` 只留给极少数人工场合（同一份内容确实要再出一版）。它**不许用来遮丑**；用了就必须在台账留下**原因原文**，`--reinstall-guide` / 台账打印里逐字可见（新增输出行：`└ 强抬原因（原文）：…` 与 `└ 该轮构建输入指纹：…`）。 |
 | **验收段（机检怎么算过）** | `node scripts/verify_capability_manifest.mjs --self-test` 的 V1 补档，全部**调唯一真源 `scripts/mb_apk_identity.sh` 当场跑**，不在机检里另算一遍：① 同内容两次派生逐字一样；② **指纹 aaaa… 与 bbbb… 必须派生出不同身份**（内容变了身份就变）；③ 同指纹两次派生必须一样（复用腿没坏）；④ 不给指纹必须 rc≠0 且红字点名"V1 补"；⑤ 干净构建给了指纹也**不许**并进去；⑥ 7 位指纹被拒。 |
 | **per-user 自检的验收段（2026-12-02 被真实物咬出来的一条，lead 拍板写死）** | V3 的 `--self-test` 分两类跑，**两类期望相反，混一类就是假红**（今天真混错过：拿装成功的实物 `installed=true` 做"单行→块状"形状互换，判词本该绿，却被要求判红 ⇒ 自测红，而解析器是对的）：<br>· **红字回归** —— 把 `installed` 掰成 false、把整个 `User <前台>` 块删掉 ⇒ **必须红**，且必须打出那条**只打印、绝不执行**的 `pm install-existing --user <前台> <包名>`（至少 2 种）。<br>· **形状回归** —— 同一批字段在**单行式 ↔ 块状式**之间换排版 ⇒ **必须仍然绿**、解析出的 `shape` 必须变成另一种、`installed/notLaunched` 必须与原件**一字不变**、**判词不许翻向**（原件绿/红，换排版后还得同向 —— 判词依赖排版就是假绿的入口）（至少 1 种）。<br>· 两类都不许在缺 `dumpsys-peruser.txt` 实物时存在：缺实物只许明写「per-user 判档：未做（缺 dumpsys-peruser.txt 实物）」，并声明 rc=0 **不等于**那条查过了。 |
+
+## 装包入口必须真装（2026-12-02 三稿，lead 拍板，append-only）
+
+> 今天最疼的两个 bug 里第一个属于这类：**活儿没干，却回绿**。`--install <目标>` 在全新构建那条路上
+> 根本不装，只打印一份"怎么装"的处置指南就 `rc=0`；而 `--help` 第 64 行白纸黑字写着"构建后装到该设备"。
+> 看日志的人（就是我）以为 K90 装上了，去设备上查，躺着的是 **15 分钟前那颗脏包**。
+> 静默不装比报错危险：报错有人会修，假绿会让人**拿旧包做人工验收**。
+
+| 条款 | 内容 |
+| --- | --- |
+| 三条路径，一条都不能少 | `scripts/agent_build.sh` 的装包有三条路：**复用腿**（构建输入指纹逐字相等 ⇒ 不重编、复用权威产物）、**verify 腿**（只校验后装）、**build 腿**（真构建完再装）。三条**都必须真装**，且都走**同一份**"装完回读"（`verify_install`）：`versionName` / `versionCode` / `lastUpdateTime` 三件 + `pm path`→`pull`→`sha256`/`cmp` 逐字相等一件 + 前台用户 `installed=true ∧ notLaunched=false`（V3）一件。**五条全绿才叫装成功**。 |
+| 指南是兜底，不是交差 | 「`adb install -r` 回了 Success 但设备上没变」那份处置指南只在**没有 `--install`** 的分支里出现。任何一条路径在给了 `--install` 之后**只打印指南就 `rc=0`** ⇒ **违约**，构建入口不许入仓。今天那个 bug 就登记在这里当反例：`--help` 承诺了装 → 日志打指南 → `rc=0` → 设备上是 15 分钟前的旧包。 |
+| adb 的 Success 不算数 | 装包成功与否**只以设备侧回读为准**。`adb install` 回 `Success` 而装后 `versionName`/`versionCode` 不是本轮那颗、或 `lastUpdateTime` 纹丝不动 ⇒ 一律判红（PackageManager 会把同版本 `-r` 静默跳过却照样回 Success）。 |
+| 装前必须再核一次字节 | 构建腿在装之前必须再跑一次 `run_check`（防"校验通过 → 两次拷贝之间产物被重编"），核对不过宁可不装。 |
+| 验收段（机检怎么算过） | `node scripts/verify_build_entry.mjs --self-test`（判据不许在机检里另算一份，只查入口有没有真走到 `verify_install`）：<br>· **静态**：三个锚点（复用 / verify / build）各自必须**认领**至少一处 `verify_install` 调用点；`if [ -n "$INSTALL_TARGET" ]; then` 的 then 分支里没有 `verify_install` ⇒ 红；在 then 分支里直接打 `reinstall_guide` ⇒ 红。<br>· **行为（假 adb）**：`MB_ADB=scripts/mb_stub_adb.sh` 把入口整条跑一遍（一个字节都不写进真机），必须 ① stub 收到过 `install -r`，② 入口打出「装成功（合取式全绿）」，③ 反向 fixture（stub 回 `Success` 却不变身份）必须 `rc≠0` 且红字落在五件套上。<br>· **变异自证（装反时必须红）**：把 build 腿的 `verify_install` 摘掉 ⇒ 静态判据必须红（实测报 3 条）；这一档不存在，静态判据就只是一段装饰。 |
+| 只读边界 | 这一条机检跑在**假 adb** 上，取证目录由 `MB_EVIDENCE_ROOT` 指到调用方给的临时目录；真机（K40/K90）在这条机检里**一次都不被访问**。 |
+
+## V4 的判据钉在要装的那颗包上，不钉在工作区（2026-12-02 三稿，lead 拍板，append-only）
+
+> 第二个"看起来成功了"：包是**干净树**编出来的（身份 `4f350d2·agent`，屏幕上不带 `-dirty`），我随后只改了
+> `scripts/agent_build.sh` 一个**脚本**文件 ⇒ 工作区脏 1 个 ⇒ V4 把这颗与 HEAD 逐字相同的干净包拦在机外。
+> 而人为了装机去用 `MB_ALLOW_DIRTY=1`，日志里就留下一条**说谎的【申报】**——屏幕上不带 `-dirty`，日志却说"装的是脏包"。
+> 判据问错了问题：它问"工作区脏不脏"，该问的是"**要装的这颗包脏不脏**"。
+
+| 条款 | 内容 |
+| --- | --- |
+| 豁免三条机器查，全等才放行 | 唯一真源 `scripts/mb_apk_identity.sh` 的 `mb_v4_artifact_is_clean <apk> <期望的干净身份> <本轮构建输入指纹>`（CLI 自查：`bash scripts/mb_apk_identity.sh v4-exempt …`）：① 要装的这颗的身份**不带 `-dirty`** 且逐字等于"当前 HEAD 该有的干净身份" `<gitShort>·<lineId>` —— **HEAD 一动即作废**；② 它的 `sidecar.buildInputFingerprint` 与本轮现算**逐字相等** ⇒ 工作区脏掉的那些文件一个都没进这颗包；③ 任一不成立（改了 `src/app/{lib,assets,android}` / `pubspec.*` / `analysis_options` / dart-defines / 能力清单）⇒ **不豁免**，照旧走脏包闸门。**`sidecar` 里读不到 `buildInputFingerprint` 一律算不相等**（读不到当相等 = 假绿）。 |
+| 这不是逃生口 | `MB_ALLOW_DIRTY=1` 原样保留，语义不变："我知道装的是脏包，我就是要装"，照旧打【申报】。豁免与它**是两条路**：豁免生效时**不打**【申报】，也不许要求申报。 |
+| **【申报】不许说谎** | 屏上身份（`versionName`）**不带 `-dirty`** 时，日志里**不许**出现"装的是脏包"或【申报】。申报只能描述**这颗包**的真实状态，不能描述工作区的天气。 |
+| 判据只此一份 | 两个装包入口（build / verify）共用同一份谓词；node 机检也调它，**不许在机检里另抄一份判据**（今天一个身份形状抄三份就漏过一回，判据抄两份同理）。 |
+| 验收段（机检怎么算过） | `node scripts/verify_capability_manifest.mjs --self-test` 的「自检（V4 补）」档，五个 fixture 全部**当场跑唯一真源**：干净身份 + 指纹相等 ⇒ 豁免且打「V4 豁免」；身份带 `-dirty` / 指纹不等 / HEAD 变了 / sidecar 没有 `buildInputFingerprint` / 身份缺 `·lineId` ⇒ **五种都必须 rc≠0 且红字点名原因**；豁免输出里出现【申报】⇒ 红。<br>`node scripts/verify_build_entry.mjs --self-test` 再补两记变异：把入口里的豁免钉死 ⇒ 与 HEAD 逐字相同的干净包必须被 `✗ V4 拒装`（实测 `rc=2`）；同一变异体 + `MB_ALLOW_DIRTY=1` ⇒ 日志**必须**冒出【申报】而屏上身份不带 `-dirty`（这条证明"说谎的申报"**能被机检看见**，不是靠人肉盯）。 |
+| 实测（今天，2026-12-02） | 装对时绿：`4f350d2·agent` 那颗在"脏的是脚本"的工作区里被豁免放行、日志打「V4 说明…没有一个进这颗包」、无【申报】。装反时红：给 `src/app/lib/features/creation/tier_config.dart` 追加一行注释 ⇒ 指纹从 `57831fbb…` 变 `eb8532f8…` ⇒ 豁免不触发 ⇒ `✗ V4 拒装` `rc=2`（改完已复原，`git status --porcelain src/app/lib` 为空）。 |
