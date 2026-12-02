@@ -637,19 +637,15 @@ const String _kAgentManualPlainDedupLabel = '这份做法刚才已翻过';
 const String _kAgentManualNoNameDetail = '这份做法没带给人看的名字，按它写的步骤往下做';
 const String _kAgentManualDedupDetail = '这一趟没取新东西，照上文那份做';
 
-/// 上面那六句（用来认出"哪些卡是没名字的"，好给并排的几张排第几）。
-const List<String> _kAgentManualUnknownLabels = <String>[
-  _kAgentManualServerLabel,
-  _kAgentManualServerDedupLabel,
-  _kAgentManualBundledLabel,
-  _kAgentManualBundledDedupLabel,
-  _kAgentManualPlainLabel,
-  _kAgentManualPlainDedupLabel,
-];
-
-/// 这张卡是不是"没名字"那一档（`agentManualCardText` 自己产的那几句之一，含带序号的那形）。
-bool _looksLikeUnnamedManualCard(String label) =>
-    _kAgentManualUnknownLabels.any((b) => label == b || label.startsWith('$b（'));
+/// 上面那六句**不再用来数份数**（2026-12-02）。
+///
+/// 以前这里挂着一张 `_kAgentManualUnknownLabels` + `_looksLikeUnnamedManualCard()`：reducer
+/// 现数"步骤流里有几张卡的卡面长着我产的这六句"来排第几。它数的是**卡片与趟次**，不是手册 ——
+/// 去重命中那一趟（一个字节都没新取）也占一个号，于是真机上出现了
+/// 「这份服务端给的做法刚才已翻过（第 3 份）」，而那一轮真取到正文的只有两份
+/// （帧 `tmp/evidence/k40-0d96851/crops/I1-2.png` 与 `crops/F4-1.png`）。
+/// 今天份数由 `StepManualLoaded` 那一档按 `AgentStep.manualFetched` + `manualName` 分配，
+/// 判词 `test/agent_manual_count_truth_test.dart`。留着这张表就是留着第二条会数错的路子，删。
 
 /// 一张"翻手册"的卡该念出来的标题与结果行（见 [StepManualLoaded]）。
 ///
@@ -664,9 +660,11 @@ bool _looksLikeUnnamedManualCard(String label) =>
  ///     命中缓存那一趟也不演「服务器已回话」。卡片这边只说真知道的来路，不替状态字代言。
 ///
 /// [source] = 这份手册来自哪一层（[StepManualLoaded.source]）。null = 装配没说，那就连来路都不猜。
-/// [unnamedOrdinal] = 它是这份会话里第几份"没名字的"（两份并排时屏上必须互相分辨得开，
-/// 否则摘掉 raw id 就退化成老板那句「不知所谓」；由 reducer 现数当前步骤流，
-/// 见 `StepManualLoaded` 那一档 —— 序号里不许带范围词，理由写在那儿）。
+/// [unnamedOrdinal] = 它是这份会话里第几份**真取到过正文的**"没名字的"手册（两份并排时屏上必须
+/// 互相分辨得开，否则摘掉 raw id 就退化成老板那句「不知所谓」）。这个号由 reducer 按
+/// `AgentStep.manualName` **分配**、只发给真取到正文的那一趟（`AgentStep.manualFetched`）：
+/// 降级趟不占号、去重命中复用原号 —— 一个号对一份真存在的手册，见 `StepManualLoaded` 那一档
+/// 与判词 `test/agent_manual_count_truth_test.dart`。序号里不许带范围词，理由写在那儿。
 ({String label, String detail}) agentManualCardText(
   String skillName, {
   bool deduped = false,
@@ -812,6 +810,9 @@ class AgentStep {
     this.detail,
     this.truth = AgentStepTruth.working,
     this.toolName = '',
+    this.manualName,
+    this.manualFetched = false,
+    this.manualOrdinal,
   });
 
   final String id;
@@ -829,6 +830,27 @@ class AgentStep {
   /// 引擎内部的工具名。**只用于判 localOnly / 挑文案，绝不上屏**（§11.5）。
   final String toolName;
 
+  /// 「翻手册」那几张卡：这一趟翻的是**哪一份**手册（内部名）。
+  ///
+  /// 与 [toolName] 同一档待遇：**只当判据，绝不上屏**（§11.5；判词
+  /// `test/agent_manual_count_truth_test.dart` 定帧渲染那条当场拦）。
+  /// 存它的唯一用途是给份数当**身份**：同一份手册的两张卡必须是同一个号，
+  /// 换了一份才往后排一个号 —— 拿卡面文字当身份就会把"没取到正文的那趟"也算进份数。
+  final String? manualName;
+
+  /// 这一趟**真的把正文取到手、回填进了模型上下文**（= 工具那条成功分支，`deduped == false`）。
+  ///
+  /// 它是份数唯一的"占号资格"判据：正文取用失败 / 取回空 的那一趟发不出 `StepManualLoaded`，
+  /// 这个字段就永远是 `false` ⇒ 不占号；去重命中那一趟也是 `false`（它只回一行摘要，
+  /// 没取新东西）⇒ 同样不占号，只复用 [manualName] 已经占下的那个号。
+  final bool manualFetched;
+
+  /// 屏上那句「（第 N 份）」里的 N —— 由 reducer 在 [StepManualLoaded] 那一档**按名字分配**。
+  ///
+  /// `null` = 这张卡不参与份数（内置点名表里那三份念得出中文名，不需要序号分辨；
+  /// 没取到正文的那趟没资格占号；去重命中而这个名字在本份会话里没占过号也不凭空给一个）。
+  final int? manualOrdinal;
+
   AgentStep copyWith({
     String? label,
     AgentStepState? state,
@@ -836,6 +858,9 @@ class AgentStep {
     bool clearDetail = false,
     AgentStepTruth? truth,
     String? toolName,
+    String? manualName,
+    bool? manualFetched,
+    int? manualOrdinal,
   }) {
     return AgentStep(
       id: id,
@@ -844,6 +869,9 @@ class AgentStep {
       detail: clearDetail ? null : (detail ?? this.detail),
       truth: truth ?? this.truth,
       toolName: toolName ?? this.toolName,
+      manualName: manualName ?? this.manualName,
+      manualFetched: manualFetched ?? this.manualFetched,
+      manualOrdinal: manualOrdinal ?? this.manualOrdinal,
     );
   }
 }
@@ -1905,16 +1933,40 @@ class AgentUiController extends StateNotifier<AgentUiState> {
         // 「我翻出这套做法」→ 点名是哪一份、干什么用。说不出来路的一张卡就是老板那句「不知所谓」。
         final step = _stepById(toolCallId);
         if (step == null) break;
-        // 认不出名字的（= 内置点名表以外的那些）内部名不许上屏，于是并排两份时会念成同一句。
-        // 现数一下当前步骤流里"已经有几份没名字的"给它排个号 —— 只数我们自己在 `agentManualCardText`
-        // 产的那几句，不去猜别人的卡，也不引入任何新状态（改了名的旧卡自然不算）。
+        // ── 「（第 N 份）」这个数：只数**真拿到正文、真进了模型上下文**的那些手册 ──────────────
+        // 真机 K40 帧 `tmp/evidence/k40-0d96851/crops/I1-2.png` 上念的是
+        // 「这份服务端给的做法刚才已翻过（第 3 份）」，而那一轮真取到正文的手册**只有两份**：
+        // 第三份正是同屏那张 `body` 为空、右侧念「没办成」的降级卡（`crops/F4-1.png`）。
+        // 旧写法拿"当前步骤流里长着我产的那几句的卡"当份数（`_looksLikeUnnamedManualCard`），
+        // 于是它数的是**趟次与卡片**，不是手册：去重命中那一趟（一个字节都没新取）也占一个号，
+        // 同一份被翻两次也多出一个号 —— 屏上给用户数了一个不存在的东西。
+        //
+        // 今天占不占号只认两件事实，谁都不许按名字猜：
+        //  · `manualFetched`（= 工具那条成功分支，`deduped == false`，正文真回填进了模型上下文）
+        //    ⇒ **才配占号**；正文取用失败/取回空的那趟发不出这条事件 ⇒ 不占号，
+        //      也不许把后面的号顶上去（判词①：先一次 body 空、再两次成功 ⇒ 那两张是 1、2）；
+        //  · 号码按 [AgentStep.manualName] **分配**（一份手册一个号，`putIfAbsent` 的形状）：
+        //    同一份先失败后成功只占**一个**号（判词②），同一份被翻两次也还是那一个号，
+        //    去重命中那一趟**复用**这个名字已有的号、不新占（判词③，就是真机那条「第 3 份」）。
+        // 内置点名表里那三份点得出中文名，本来就不靠序号分辨 ⇒ 不参与份数（`null`）。
         // 数的是**这份会话**（步骤流跨回合不清屏），所以序号那句不许写"这一轮"（见上面函数注释）。
-        final unnamed = _kAgentBuiltinManuals.containsKey(skillName.trim())
-            ? null
-            : 1 +
-                state.steps
-                    .where((s) => s.id != toolCallId && _looksLikeUnnamedManualCard(s.label))
-                    .length;
+        final manual = skillName.trim();
+        final named = _kAgentBuiltinManuals.containsKey(manual);
+        final taken = <String, int>{}; // 名字 → 已占下的号（只有真取到正文的那些才有）
+        for (final s in state.steps) {
+          final n = s.manualName, o = s.manualOrdinal;
+          if (n == null || o == null || !s.manualFetched) continue;
+          taken.putIfAbsent(n, () => o);
+        }
+        final int? unnamed;
+        if (named || manual.isEmpty) {
+          unnamed = null;
+        } else if (deduped) {
+          // 去重命中：这一趟没取新东西，只许复用那份的号；这份会话里它没占过号就不凭空给一个。
+          unnamed = taken[manual];
+        } else {
+          unnamed = taken[manual] ?? taken.length + 1;
+        }
         final card = agentManualCardText(skillName,
             deduped: deduped, source: source, unnamedOrdinal: unnamed);
         state = state.copyWith(
@@ -1923,6 +1975,11 @@ class AgentUiController extends StateNotifier<AgentUiState> {
                 ? s.copyWith(
                     label: agentHuman(card.label),
                     detail: agentHuman(card.detail),
+                    // 这一趟**真把正文取进上下文**了才 `manualFetched: true`（`deduped == false`
+                    // 就是工具那条成功分支的形状）；份数只认这一个事实。
+                    manualName: manual.isEmpty ? null : manual,
+                    manualFetched: !deduped,
+                    manualOrdinal: unnamed,
                     // 右侧那几个字（状态字）**不再硬写** `localOnly`（2026-12-02，lead 拍板）。
                     // 上一手把卡面改成「翻出一份服务端给的做法」之后，这里还钉着
                     // 「本机自带，没问过服务器」—— 同一张卡两句话互相打脸（真机 K40 帧

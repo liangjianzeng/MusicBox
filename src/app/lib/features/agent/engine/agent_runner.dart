@@ -237,6 +237,14 @@ class AgentRunner {
     final breaker = _ToolCircuitBreaker(cfg.consecutiveFailureLimit);
     final perToolCalls = <String, int>{};
     final loadedSkills = <String>[];
+    // 本回合模型点过的**不在册**能力名 → 点名次数（2026-12-02）。
+    //
+    // 为什么按回合、不按引擎寿命：护栏那份 `_guardrails.unknownToolNames` 是引擎级的集合，
+    // 同一个名字第二次撞见时它已经"报过了"—— 而日志要的恰恰是**这一次 run 里它又点了**，
+    // 归因（哪个回合、第几步、哪一次调用）只有按 run 数才对得上。去重也在这儿做：
+    // 一个名字一个 run 最多两行（首次一行 + 真熔断那一档一行），免得模型反复喊同一个名字
+    // 把 `[MB-STREAM]` 刷爆（刷屏的日志等于没有日志）。
+    final unknownToolHits = <String, int>{};
     final runWarnings = <String>[];
     // 同一次降级的**两份数据**（2026-12-02，lead 拍板）：上面那份是可归因的审计（带工具名与
     // 被操作的 id，查事故用），下面那份是屏上那一行（工具自己写的人话，零内部名）。
@@ -476,6 +484,7 @@ class AgentRunner {
                   breaker: breaker,
                   perToolCalls: perToolCalls,
                   loadedSkills: loadedSkills,
+                  unknownToolHits: unknownToolHits,
                   warnings: runWarnings,
                   notices: runNotices,
                 )));
@@ -573,6 +582,7 @@ class AgentRunner {
     required _ToolCircuitBreaker breaker,
     required Map<String, int> perToolCalls,
     required List<String> loadedSkills,
+    required Map<String, int> unknownToolHits,
     required List<String> warnings,
     required List<String> notices,
   }) async {
@@ -593,7 +603,29 @@ class AgentRunner {
         firstTime: firstTime,
         userLabel: firstTime ? '有个我用不上的路子，我跳过了' : '我跳过了一个用不上的路子',
       ));
-      breaker.recordFailure(name);
+      final trippedUnknown = breaker.recordFailure(name);
+      // ── 留痕：把模型点了**什么名字**念进日志（2026-12-02，lead 拍板）──────────────────────
+      // 真机那轮（`tmp/evidence/k40-0d96851/`）屏上反复出现「这条路现在走不通 / 有个我用不上的
+      // 路子，我跳过了」，而 `[MB-STREAM]` 里只有 `tools=0`/`tools=1` 这种计数 —— 名字今天只活在
+      // 护栏集合（`AgentRunResult.deprecatedTools`）里，捞日志的人看不见模型到底点了什么。
+      //
+      // 三条边界（判词 `test/agent_unknown_tool_trace_test.dart` 逐条钉住）：
+      //  · **只进这一条通道**：`agentStreamTrace` 的去向是 `print('[MB-STREAM] …')` + debug 包里
+      //    那份 `cache/mb_stream.log`（`agent_bootstrap.dart:_installStreamTraceSink`）。屏上那句
+      //    人话由防腐层写死（`agent_bootstrap.dart` 的 `AgentToolDeprecated` 那一档 →
+      //    `这条路现在走不通`），本文件一个字都没往它身上加；也不许在这儿写正则删模型的话。
+      //  · **可归因**：带得上 回合号 / 步号 / 第几次点名 / 模型自己那条调用的 id —— 同一次 run 里
+      //    几条同名日志归得到一处，也回填得回 `newMessages` 里那条 tool 回填。
+      //  · **不刷屏**：去重按**回合**（`unknownToolHits`），一个名字一个回合最多两行 ——
+      //    首次一行，真撞出连续失败熔断那一档再一行。护栏那份是引擎级集合，同一个名字第二次
+      //    撞见时它已经"报过了"，日志要的却是"这一次 run 里它又点了"，所以判据在这儿，不在那儿。
+      final hits = (unknownToolHits[name] ?? 0) + 1;
+      unknownToolHits[name] = hits;
+      if (hits == 1 || trippedUnknown) {
+        agentStreamTrace('未知工具：$name，已跳过（回合 $turnIndex 第 $step 步，'
+            '本回合第 $hits 次点名，调用 ${call.id}'
+            '${trippedUnknown ? '，连续失败 ${breaker.failuresOf(name)} 次已停用' : ''}）');
+      }
       budget.toolCalls++;
       return _CallOutcome(_backfill(
         call,
