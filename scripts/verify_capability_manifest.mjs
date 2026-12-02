@@ -59,9 +59,18 @@ const SHARED_LEDGER = path.join(APK_DIR, '.mb-identity.ledger');
 //   · V1（2026-12-02 起，唯一入口只发这一种）：`<git7>[-dirty]·<lineId>`，例 `8098209·agent` —— **里面没有时钟**；
 //   · legacy：`<git>-<12 位分钟戳>`，2026-12-02 之前那批（`8098209-202612021639`），**只用于认旧物**，
 //     拿它 mint 新号就是违约（V1：身份里不许出现时间戳）—— 所以这里还有一条"新产物不许是 legacy 形状"的判定。
-const ID_RE_CANON = /^([0-9a-fA-F]{7,40}|unknown)(-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+// V1 补（2026-12-02 二稿，lead 拍板「取更硬的那一种」）：脏构建的身份并上构建输入指纹前 6 位，
+// 形如 `8098209-dirty+444903·agent`。`+<6 hex>` 只许跟在 -dirty 之后（干净构建不许带）。
+// 为什么：(commit, dirty, lineId) 在脏树下对"内容变了"不敏感 —— 实测过同一身份 / 同一个号底下躺两份字节，
+// 「我的」那一格两版完全同名 ⇒ 人工验收机拿到哪一颗没人知道。口径唯一在 scripts/mb_apk_identity.sh，这里只是认账。
+const ID_RE_CANON = /^([0-9a-fA-F]{7,40}|unknown)(-dirty(\+[0-9a-f]{6})?)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const ID_RE_LEGACY = /^([0-9a-fA-F]{7,40}|unknown)-\d{12}$/;
-const ID_RE = /^(?:(?:[0-9a-fA-F]{7,40}|unknown)(?:-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}|(?:[0-9a-fA-F]{7,40}|unknown)-\d{12})$/;
+// ID_RE = "两种形状之一"。**由上面两条拼出来，不再手写第三份** —— 2026-12-02 实测：这里原本是手抄的第三份正则，
+// V1 补给身份加了 `+fp6`，我只改了 ID_RE_CANON 就漏了它，结果 `3c47133-dirty+57831f·agent` 被自己的机检判成
+// "不是本入口编的"（产物被 mv 进 quarantine）。一个形状三份抄本 = 必有一份漂移，从此按构造取。
+const ID_RE = new RegExp(
+  `^(?:${ID_RE_CANON.source.replace(/^\^|\$$/g, '')}|${ID_RE_LEGACY.source.replace(/^\^|\$$/g, '')})$`
+);
 // 与 mb_apk_identity.sh 的"≥8 位连续数字就是时间戳混进身份"同一条判据
 const TS_IN_ID = /[0-9]{8,}/;
 
@@ -765,8 +774,16 @@ function selfTest() {
   console.log(head('自检（V1）：同一份内容重复派生身份 ⇒ 必须逐字一样；身份里出现时间戳 ⇒ 必须咬'));
   // 红字一律走 stderr（与闸门脚本一个口径），所以成败两条路都必须把 stdout+stderr 一起收回来判。
   const sh = (args, input, env) => {
-    const r = spawnSync('bash', args, { cwd: ROOT, encoding: 'utf8', input, env: { ...process.env, ...(env || {}) } });
+    // input 缺省必须给 **空串**，不能留 undefined：undefined 时 node 会把子进程 stdin 挂成一根**没人关的管道**，
+    // 被调的 bash 里只要有任何东西读 stdin，这个闸门就**永久挂死**（2026-12-02 实测：`node scripts/
+    // verify_capability_manifest.mjs` 卡 20 分钟不返回，只能 kill；当时并发在跑 adb 装包，但根因是这根管道 ——
+    // 一道会挂死的闸门等于一道会被跳过的闸门，所以顺手加 timeout：卡住也必须是**红**，不许是"没跑完"）。
+    const r = spawnSync('bash', args, {
+      cwd: ROOT, encoding: 'utf8', input: input ?? '', timeout: 180000,
+      env: { ...process.env, ...(env || {}) },
+    });
     if (r.error) return { rc: 127, out: String(r.error.message) };
+    if (r.signal) return { rc: 124, out: `子进程被 ${r.signal} 打断（超时 180s，判红处理）\n${r.stdout || ''}${r.stderr || ''}` };
     return { rc: r.status ?? 1, out: `${r.stdout || ''}${r.stderr || ''}` };
   };
   const idArgs = (dirty) => [IDENTITY_SH, 'identity', ROOT, dirty, LINE_ID, DEFAULT_LEDGER, SHARED_LEDGER];
@@ -785,20 +802,56 @@ function selfTest() {
   if (!ID_RE_CANON.test(idClean)) { console.log(red(`派生出的身份不合 V1 形状：'${idClean}'（应匹配 ${ID_RE_CANON}）`)); return 1; }
   if (TS_IN_ID.test(idClean)) { console.log(red(`派生出的身份里带 ≥8 位连续数字（时间戳混进身份，V1 禁止）：'${idClean}'`)); return 1; }
   if (!/^[0-9]+$/.test(vcClean) || Number(vcClean) <= 0) { console.log(red(`派生出的 versionCode 不是正整数：'${vcClean}'`)); return 1; }
-  if (!/-dirty·/.test(idDirty)) { console.log(red(`dirty=1 时身份没带 -dirty（V4 的第一半就废了）：'${idDirty}'`)); return 1; }
+  if (!/-dirty·/.test(idDirty) && !/-dirty\+[0-9a-f]{6}·/.test(idDirty)) {
+    console.log(red(`dirty=1 时身份没带 -dirty（V4 的第一半就废了）：'${idDirty}'`)); return 1;
+  }
   console.log(green(`同一份内容两次派生逐字一样：${idClean} / versionCode=${vcClean}（身份里无时钟）；dirty=1 ⇒ ${idDirty}`));
+
+  // ── V1 补（2026-12-02 二稿，lead 拍板「取更硬的那一种」）：脏身份必须并上构建输入指纹前 6 位，
+  //    且**内容变了身份就变、同内容重跑仍复用**。这两条都是拿唯一真源（bash 那份）当场跑的，不在这里另算。
+  //    为什么值得机检：今天实测同一身份 `8098209-dirty·agent`/同一个号 29936680 底下躺过两份字节
+  //    （a94b70ab → 504ade4b），「我的」那一格两版**完全同名** —— 人工验收机拿到哪一颗没人知道。
+  //    这病不许靠 --force-revision 手工抬号遮：那是事后补救，屏上照样同名。
+  console.log(head('自检（V1 补）：脏身份并 +fp6 —— 内容变了身份就变，同内容重跑仍复用，没指纹就不许发身份'));
+  const bashSrc = (body) => sh(['-c', `source '${IDENTITY_SH}' >/dev/null 2>&1; ${body}`]);
+  const idD1 = bashSrc(`mb_identity_of 8098209 1 agent ${'a'.repeat(64)}`);
+  const idD2 = bashSrc(`mb_identity_of 8098209 1 agent ${'b'.repeat(64)}`);
+  const idDsame = bashSrc(`mb_identity_of 8098209 1 agent ${'a'.repeat(64)}`);
+  const idNoFp = bashSrc(`mb_identity_of 8098209 1 agent`);
+  const idCleanWithFp = bashSrc(`mb_identity_of 8098209 0 agent ${'a'.repeat(64)}`);
+  const idShortFp = bashSrc(`mb_identity_of 8098209 1 agent 4449034`);
+  const one = (r) => (r.out || '').trim().split('\n').pop() || '';
+  if (idD1.rc !== 0 || idD2.rc !== 0) { console.log(red(`脏身份带指纹派生失败：\n${idD1.out}${idD2.out}`)); return 1; }
+  if (!/-dirty\+[0-9a-f]{6}·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(one(idD1))) {
+    console.log(red(`脏身份没并上构建输入指纹前 6 位（V1 补禁止）：'${one(idD1)}' —— 屏上分不出两份字节就是今天那个病`)); return 1;
+  }
+  if (one(idD1) === one(idD2)) { console.log(red(`**内容变了身份却没变**：指纹 aaaa… 与 bbbb… 派生出同一个身份 '${one(idD1)}' —— 这就是"同一身份两颗字节"的成因，V1 补判红`)); return 1; }
+  if (one(idD1) !== one(idDsame)) { console.log(red(`同一份内容（同指纹）两次派生不一样（'${one(idD1)}' / '${one(idDsame)}'）—— 复用腿被写坏了`)); return 1; }
+  if (idNoFp.rc === 0) { console.log(red('脏构建**没给指纹**竟然派生出身份（' + one(idNoFp) + '）—— 等于允许"屏上同名两版"重新出现，判红')); return 1; }
+  if (!/V1 补|构建输入指纹/.test(idNoFp.out)) { console.log(red('脏构建缺指纹虽然拒了，但红字没说清是 V1 补这条（现场没人知道怎么修）：\n' + idNoFp.out)); return 1; }
+  if (idCleanWithFp.rc !== 0 || one(idCleanWithFp).includes('+')) {
+    console.log(red(`干净构建**不该**并指纹（内容就是那个 commit，并了会因构建机差异长出多个身份）：rc=${idCleanWithFp.rc} '${one(idCleanWithFp)}'`)); return 1;
+  }
+  if (idShortFp.rc === 0) { console.log(red('指纹长度不合（7 位）竟然被接受：' + one(idShortFp) + ' —— 形状护栏漏了')); return 1; }
+  console.log(green(`  内容变了身份就变：${one(idD1)} ≠ ${one(idD2)}；同指纹重跑逐字一样；没指纹 ⇒ 当场拒发（红字见上）；干净构建不并指纹`));
+  if (!/-dirty\+[0-9a-f]{6}·/.test(idDirty)) {
+    console.log(red(`构建侧（CLI）脏身份没带 +fp6（只在这个仓库脏的时候才看得见，现在工作区是脏的就该带）：'${idDirty}'`)); return 1;
+  }
 
   // ────────────────────────────────────────────────────────────────────────────
   // 档 6（V4）：dirty 就是脏 —— 脏包默认必须被拒装，MB_ALLOW_DIRTY=1 才放行且必须申报。
   // ────────────────────────────────────────────────────────────────────────────
   console.log(head('自检（V4）：脏包默认拒装；MB_ALLOW_DIRTY=1 才放行（且日志里必须"申报"）'));
   const idBase = idClean.replace(/-dirty·/, '·');
-  const denied = sh([IDENTITY_SH, 'install-allowed', `${idBase.replace(/·.*/, '')}-dirty·${LINE_ID}`, '3'], undefined, { MB_ALLOW_DIRTY: '' });
+  // V4 的输入用**本轮真实派生出来的那颗脏身份**（现在它带 +fp6），不再手拼一个旧的无指纹形状 ——
+  // 拿旧形状测 V4，测的是"旧形状还认不认"，测不到"真要在机上装的那颗会不会被拦"。
+  const idDirtyForV4 = /-dirty\+[0-9a-f]{6}·/.test(idDirty) ? idDirty : `${idBase.replace(/·.*/, '')}-dirty·${LINE_ID}`;
+  const denied = sh([IDENTITY_SH, 'install-allowed', idDirtyForV4, '3'], undefined, { MB_ALLOW_DIRTY: '' });
   if (denied.rc === 0) { console.log(red('V4 失效：身份带 -dirty 且 gitDirty=3，install-allowed 竟然放行了 —— 脏包能直接上老板点名的机器')); return 1; }
   if (!/V4 拒装/.test(denied.out) || !/MB_ALLOW_DIRTY/.test(denied.out)) {
     console.log(red('V4 拒装了但没说清逃生口（红字里要出现 MB_ALLOW_DIRTY 与"申报"），现场没人知道怎么合法放行：\n' + denied.out)); return 1;
   }
-  const allowed = sh([IDENTITY_SH, 'install-allowed', `${idBase.replace(/·.*/, '')}-dirty·${LINE_ID}`, '3'], undefined, { MB_ALLOW_DIRTY: '1' });
+  const allowed = sh([IDENTITY_SH, 'install-allowed', idDirtyForV4, '3'], undefined, { MB_ALLOW_DIRTY: '1' });
   if (allowed.rc !== 0 || !/【申报】/.test(allowed.out)) { console.log(red('MB_ALLOW_DIRTY=1 没有"放行 + 申报"两件事都做：\n' + allowed.out)); return 1; }
   const cleanPass = sh([IDENTITY_SH, 'install-allowed', idBase, '0'], undefined, { MB_ALLOW_DIRTY: '' });
   if (cleanPass.rc !== 0) { console.log(red('干净身份（无 -dirty、gitDirty=0）被 V4 误拦 —— 这条会把正常构建一起堵死：\n' + cleanPass.out)); return 1; }

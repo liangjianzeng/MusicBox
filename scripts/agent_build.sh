@@ -292,11 +292,14 @@ run_check() {
   dirty_flag=0; GIT_DIRTY_VIEW="$(mb_git_dirty_count "$ROOT")" || GIT_DIRTY_VIEW=""
   [ -n "$GIT_DIRTY_VIEW" ] && [ "$GIT_DIRTY_VIEW" != "0" ] && dirty_flag=1
   export MB_PROJECT_ROOT="$ROOT" MB_FLUTTER_ARGS_FOR_FINGERPRINT="${FLUTTER_ARGS[*]:-}"
-  log "· 身份规则（V1，2026-12-02 起）：versionName = <git 短哈希>[-dirty]·<lineId>  ← **身份里没有时钟**"
-  log "            versionCode = 台账派生的确定性整数：同一 (commit, dirty, lineId) 复用台账里的号；新的才「历史最大 + 1」"
+  log "· 身份规则（V1 + V1 补，2026-12-02 起）：versionName = <git 短哈希>$([ "$dirty_flag" = 1 ] && echo '[-dirty+<构建输入指纹前 6 位>]')·<lineId>  ← **身份里没有时钟**"
+  log "            脏树为什么并 +fp6（lead 拍板）：(commit, dirty, lineId) 对\"内容变了\"不敏感 —— 今天实测同一身份两个 sha、屏上完全同名，"
+  log "            人工验收机拿到哪一颗没人知道。**不靠 --force-revision 手工抬号遮**：内容变了身份就变，号跟着台账走。"
+  log "            versionCode = 台账派生的确定性整数：同一 (commit, dirty, 指纹, lineId) 复用台账里的号；新的才「历史最大 + 1」"
   log "            时间只进 sidecar/ledger 的审计字段（builtAt/mintedAt/登记时间），永不进身份、永不进号的算法"
   if fp="$(mb_build_input_fingerprint_hex 2>/dev/null)"; then
-    next_vn="$(mb_identity_of "$git" "$dirty_flag" "$LINE_ID" 2>/dev/null)" || next_vn="?"
+    # 预览也算 +fp6：脏树不给指纹就派生不出身份（宁可打 ? 也不发一颗屏上分不出的同名身份）
+    next_vn="$(mb_identity_of "$git" "$dirty_flag" "$LINE_ID" "$fp" 2>/dev/null)" || next_vn="?"
     next_src="$(mb_ledger_code_of_identity "$next_vn" "$LEDGER" "$SHARED_LEDGER" 2>/dev/null)" && next_vc="$next_src（复用）" || {
       next_vc="$(( $(mb_ledger_max_code "$LEDGER" "$SHARED_LEDGER") + 1 ))（新发）"; }
     log "· 下一轮将要用的身份：$next_vn  (versionCode=$next_vc, git=$git, dirty=$dirty_flag)"
@@ -691,6 +694,10 @@ fi
 GIT_DIRTY_FLAG=0; [ -n "${GIT_DIRTY:-}" ] && [ "$GIT_DIRTY" != "0" ] && GIT_DIRTY_FLAG=1
 export MB_PROJECT_ROOT="$ROOT" MB_FLUTTER_ARGS_FOR_FINGERPRINT="${FLUTTER_ARGS[*]:-}"
 FP_NOW="$(mb_build_input_fingerprint_hex)" || die "算不出构建输入指纹 —— 没有指纹就没有「输入未变」这件事，本轮不许复用旧产物，也不许硬编" 1
+# 指纹是身份的**组成**（V1 补，lead 2026-12-02 拍板）：dirty 构建的身份后缀 `-dirty+<前 6 位>` 从这儿来。
+# 必须在这里 export：派生身份（锁外那次与锁内那次）、复用判定、台账对账三处都要读到**同一份**指纹，
+# 任何一处漏了都会被 mb_identity_of 当场判红（脏构建没指纹 = 不许发身份），不会悄悄降级成旧形状。
+export MB_FP_FOR_IDENTITY="$FP_NOW"
 mb_derive_identity "$LEDGER" "$GIT_SHORT" "$GIT_DIRTY_FLAG" "$LINE_ID" ${FORCE_REVISION:+--force-revision} ${FORCE_REVISION:+"$FORCE_REVISION"} "$SHARED_LEDGER" \
   || die "派生本轮构建身份失败（见上面红字）" 1
 export MB_BUILD_ID MB_APP_ID_SUFFIX="$SUFFIX" MB_APP_ID="$EXPECTED_PACKAGE"
@@ -859,7 +866,13 @@ LAST_LEDGER="$(mb_ledger_last_minute "$LEDGER")"
 if [ "${MB_VERSION_CODE:-0}" -gt "${LAST_LEDGER:-0}" ] 2>/dev/null; then
   die "versionCode=$MB_VERSION_CODE 没落进 ledger（$LEDGER 里最大只有 $LAST_LEDGER）—— 没登记的号不许上岗，单调性无从证明" 1
 fi
-if [ -n "${MB_VERSION_CODE:-}" ] && ! grep -qE "^${MB_VERSION_CODE}\|${MB_BUILD_ID//./\\.}\|" "$LEDGER" 2>/dev/null; then
+# 号与串必须**一起**登记过（planned 那一行就是干这个的）。
+# ⚠️ 这里从前是 `grep -qE "^${M}\|${VN//./\\.}\|"` —— 只转义了点号。V1 补之后身份里合法地出现 `+`
+#    （`3c47133-dirty+57831f·agent`），`+` 在 ERE 里是量词，那一行当场匹配不上，**新身份被自己的查账判红**
+#    （2026-12-02 实测：构建成功、包也真编出来了，却在这里 die 并把产物移进 quarantine）。
+#    查账不该拿正则去啃一个自己定的结构化串：改成按 `|` 切字段做**逐字相等**，从此身份里出现任何元字符都不会再骗过它。
+if [ -n "${MB_VERSION_CODE:-}" ] && ! awk -F'|' -v m="$MB_VERSION_CODE" -v vn="$MB_BUILD_ID" \
+     '$1 == m && $2 == vn { found = 1 } END { exit found ? 0 : 1 }' "$LEDGER" 2>/dev/null; then
   die "ledger 里找不到「$MB_VERSION_CODE|$MB_BUILD_ID」这一行 —— 号与串没有一起登记，本轮不可信" 1
 fi
 

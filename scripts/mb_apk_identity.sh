@@ -42,7 +42,15 @@
 #   **变不变灰**（hasGitIdentity，纯样式），显示内容恒等于安装清单里的 versionName（label = versionName 空格 包名）
 #   ⇒ 换形状不会让那一格空白或崩，也不会谎报；它认不认新形状属 V2（build_info.dart）的改动面，本轮不动那个文件。
 MB_ID_SEP='·'                        # 中点 U+00B7：身份里"哪条线"的分隔符。不许换成 ASCII（会和 git 段的 `-` 混）
-MB_ID_RE_CANON='^([0-9a-fA-F]{7,40}|unknown)(-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
+MB_ID_RE_CANON='^([0-9a-fA-F]{7,40}|unknown)(-dirty(\+[0-9a-f]{6})?)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
+# **V1 补（2026-12-02 二稿，lead 拍板「取更硬的那一种」）**：dirty 构建的身份里必须并上**构建输入指纹前 6 位**，
+#   形如 `8098209-dirty+444903·agent`。为什么必须并：身份 = (commit, dirty, lineId) 在**脏树**下对"内容变了"不敏感 ——
+#   今天实测：同一身份 `8098209-dirty·agent`/同一个号 29936680 底下躺着两份字节（a94b70ab → 504ade4b），
+#   「我的」那一格两版**完全同名**，人工验收机拿到哪一颗没人知道 —— 这正是老板"版本混乱"的体感来源。
+#   不靠 `--force-revision` 手工抬号遮：内容变了身份就变，号就从台账跟着变；**同内容重跑仍复用**（复用腿一条不松）。
+#   `+fp6` 只许出现在 `-dirty` 之后（干净构建的内容就是那个 commit，不需要也不许带）；6 位是从 64 位全指纹里取的，
+#   取 6 位是为了屏幕上一格念得完，全指纹仍逐字进 sidecar/台账的 buildInputFingerprint 列并被机检逐字比。
+#   取 6 位不会撞上"≥8 位连续数字"那道时间戳护栏（最多 6 位）。
 # **只用于认旧物**：2026-12-02 之前那份 `<git>-<12 位分钟戳>` 仍是我们这条线编的（ledger 里有它的记录），
 # 换形状那一刻不许把自己的历史判成 foreign 再 mv 走 —— 那是拿刀砍自己上一轮。
 # **派生新身份一律走 MB_ID_RE_CANON**，拿 LEGACY 去 mint 就是违约（V1：身份里不许出现时间戳）。
@@ -162,7 +170,8 @@ mb_mtime()  { stat -c %Y "$1" 2>/dev/null || echo 0; }
 
 # ── 身份推导：**内容的函数**（V1，2026-12-02 重写；旧版"预留一个 epoch 分钟"的算法整体作废）──────
 # 规则（写死，别处不许另算；gradle 只认环境变量，绝不再自己算第二遍）：
-#   ① versionName = mb_identity_of <git短哈希> <dirty> <lineId> —— 只由这三样决定，**没有时钟参与**。
+#   ① versionName = mb_identity_of <git短哈希> <dirty> <lineId> [<构建输入指纹>] —— 由这几样决定，**没有时钟参与**；
+#      dirty 时后缀是 `-dirty+<指纹前 6 位>`（V1 补，2026-12-02 lead 拍板）：内容变了身份必须跟着变。
 #   ② versionCode 也是这三样的函数：
 #        台账里已登记过这个身份 ⇒ **复用**它的号（不 mint）—— 这就是"同一份内容重复构建不重 mint 号"那一刀；
 #        台账里没有          ⇒ 取「所有账本（本线 + 共用历史）历史最大值 + 1」，并机检它**严格大于**每一个历史号。
@@ -188,12 +197,31 @@ mb_git_dirty_count() {
 }
 
 # 身份串的唯一算法（**唯一出口**：构建侧 / 机检 / 取证对账都从这里取，不许在别处拼字符串）
-mb_identity_of() {  # <git短哈希|unknown> <dirty 0|1> <lineId> → stdout
+mb_identity_of() {  # <git短哈希|unknown> <dirty 0|1> <lineId> [构建输入指纹(6 或 64 位十六进制)] → stdout
   local git="${1:-unknown}" dirty="${2:-0}" line="${3:-agent}" s
+  local fp="${4:-${MB_FP_FOR_IDENTITY:-}}"
   printf '%s' "$git" | grep -qE '^([0-9a-fA-F]{7,40}|unknown)$' || { echo "✗ 非法 git 段：'$git'（只许 7–40 位十六进制或 unknown）" >&2; return 1; }
   line="$(mb_valid_line_id "$line")" || return 1
   case "$dirty" in (0|1) ;; *) echo "✗ 非法 dirty：'$dirty'（只许 0/1）" >&2; return 1 ;; esac
-  s="$git"; [ "$dirty" = "1" ] && s="${s}-dirty"
+  s="$git"
+  if [ "$dirty" = "1" ]; then
+    # dirty ⇒ **必须**带上构建输入指纹（lead 2026-12-02 拍板）。宁可停下也不发一颗"脏树同名两版"的身份出去：
+    # 少这个后缀，屏上就分不出两份字节，台账那一行的 sha 也会与包体脱钩 —— 那是把今天刚修完的病再养回来。
+    case "${fp:-}" in
+      ''      ) echo "✗ 脏构建必须把构建输入指纹并进身份（V1 补，lead 2026-12-02 拍板），但这一轮没给指纹：
+  调用要写成 mb_identity_of <git> 1 <lineId> <fp>，或先 export MB_FP_FOR_IDENTITY=<64 位指纹>
+  指纹算不出来就先修指纹（mb_build_input_fingerprint_hex），别发一颗屏上分不出的身份" >&2; return 1 ;;
+      [0-9a-f]*[0-9a-f] ) ;;
+      *       ) echo "✗ 构建输入指纹形状不合（要 6 或 64 位小写十六进制），拿到的是：'${fp}'" >&2; return 1 ;;
+    esac
+    if [ "${#fp}" != "6" ] && [ "${#fp}" != "64" ]; then
+      echo "✗ 构建输入指纹长度不合（要 6 或 64 位），拿到 ${#fp} 位：'${fp}'" >&2; return 1
+    fi
+    s="${s}-dirty+${fp:0:6}"
+  elif [ -n "${fp:-}" ]; then
+    # 干净构建**故意不并指纹**：内容就是那个 commit，并进去只会让同一 commit 因构建机差异长出多个身份。
+    :
+  fi
   s="${s}${MB_ID_SEP}${line}"
   printf '%s' "$s" | grep -qE "$MB_ID_RE_CANON" || { echo "✗ 派生出的身份不合规范形状（$MB_ID_RE_CANON）：$s" >&2; return 1; }
   # 二次护栏：身份里不许出现任何"像时间戳"的东西（≥8 位连续数字）。V1 那句"身份里不许出现时间戳"就靠这条钉死。
@@ -263,8 +291,8 @@ mb_derive_identity() {  # <ledger> <git> <dirty 0|1> <lineId> [--force-revision 
   local force=""
   if [ "${1:-}" = "--force-revision" ]; then force="${2:-未给原因}"; shift 2; fi
   local -a extra=("$@")
-  local vn reused code baseline
-  vn="$(mb_identity_of "$git" "$dirty" "$line")" || return 1
+  local vn reused code baseline fp="${MB_FP_FOR_IDENTITY:-}"
+  vn="$(mb_identity_of "$git" "$dirty" "$line" "${fp:-}")" || return 1
   baseline="$(mb_ledger_max_code "$ledger" ${extra[@]+"${extra[@]}"})"
   reused="$(mb_ledger_code_of_identity "$vn" "$ledger" ${extra[@]+"${extra[@]}"})" || reused=""
   if [ -n "$force" ]; then
@@ -474,7 +502,7 @@ mb_write_sidecar() {
   L+=("  \"scratchPath\": \"$(mb_json "${MB_SC_SCRATCH_PATH:-}")\"")
   L+=("  \"capability\": $cap")
   L+=("  \"capabilitySource\": \"$(mb_json "${MB_SC_CAPABILITY_SOURCE:-scripts/verify_capability_manifest.mjs --emit（从构建输入算，不读 UI）}")\"")
-  L+=("  \"identityRule\": \"V1（2026-12-02 起）：versionName=<gitShort7>[-dirty]·<lineId>；versionCode=台账派生的确定性整数（同一 (commit,dirty,line) 复用台账里的号，新的才取历史最大+1）。身份里没有时钟。epochMinute/builtAt/mintedAt 只是审计。旧产物（<git>-<12 位分钟戳>）仍按 legacy 形状认，但不再派生。\"")
+  L+=("  \"identityRule\": \"V1（2026-12-02 起）+ V1 补（同日二稿）：versionName=<gitShort7>[-dirty[+<构建输入指纹前6位>]]·<lineId> —— 脏构建并上指纹，内容变了身份就变（同内容重跑仍复用号）；versionCode=台账派生的确定性整数（同一 (commit,dirty,指纹,line) 复用台账里的号，新的才取历史最大+1）。身份里没有时钟。epochMinute/builtAt/mintedAt 只是审计。旧产物（<git>-<12 位分钟戳>、无 +fp6 的 -dirty 形状）仍按老形状认，但不再派生。\"")
   local body="" line
   for line in "${L[@]}"; do
     [ -n "$body" ] && body+=$',\n'
@@ -667,7 +695,7 @@ mb_ledger_audit() {
   if [ ! -f "$ledger" ]; then echo "· ledger 还没有（$ledger 不存在）—— 还没通过本脚本构建过"; return 0; fi
   local bad=0 rows=0 builds=0
   local -a M_LIST=()
-  local -A M_VN=() M_GIT=() M_SHA=() M_SEALED=() M_REASON=() M_FP=() M_AT=() VN_SEEN=()
+  local -A M_VN=() M_GIT=() M_SHA=() M_SEALED=() M_REASON=() M_FP=() M_AT=() VN_SEEN=() VN_SHA=()
   local m vn git sha tag pkg reason fp at
   while IFS='|' read -r m vn git sha tag pkg reason fp at _rest; do
     case "$m" in (''|'#'*|*[!0-9]*) continue ;; esac
@@ -680,7 +708,23 @@ mb_ledger_audit() {
     [ -n "${reason:-}" ] && M_REASON[$m]="$reason"
     [ -n "${fp:-}" ]     && M_FP[$m]="$fp"
     [ -n "${at:-}" ]     && M_AT[$m]="$at"
-    [ -n "${sha:-}" ] && [ "${sha:-}" != "-" ] && M_SHA[$m]="$sha"
+    if [ -n "${sha:-}" ] && [ "${sha:-}" != "-" ]; then
+      # ── V1 补（lead 2026-12-02 拍板）：同一身份**绝不允许**登记两份不同字节 ──────────────
+      # 必须在**读循环**里查：打印循环是按 M 去重的，同一 M 的两行只留最后那个 sha，两个不同 sha 根本碰不到头
+      # —— 2026-12-02 实测：这段先前写在打印循环里，对着今天那本真实的账（29936680 下 a94b70ab 与 504ade4b
+      # 两个 sha）判了绿，等于装了个不咬人的判据。判据装了就得当着真物验它咬。
+      # 只对**新形状**（身份里带 +fp6）硬判：无 +fp6 的行是 V1 补之前那批，账本里那条不一致是历史遗留，
+      # 已经由"把指纹并进身份"根治，不许拿它把今天的构建全堵死（历史要认，见 LEGACY 那条纪律）。
+      case "$vn" in
+        *+*)
+          if [ -n "${VN_SHA[$vn]:-}" ] && [ "${VN_SHA[$vn]}" != "$sha" ]; then
+            echo "  ✗ 身份 $vn 登记了**两份不同字节**（${VN_SHA[$vn]:0:12}… / ${sha:0:12}…）—— 同一身份两颗包，「我的」那一格完全同名，人工验收机拿到哪一颗没人知道（V1 补禁止：身份里的 +fp6 没跟着内容走）"; bad=1
+          else
+            VN_SHA[$vn]="$sha"
+          fi ;;
+      esac
+      M_SHA[$m]="$sha"
+    fi
     case " ${M_LIST[*]-} " in *" $m "*) ;; *) M_LIST+=("$m") ;; esac
   done < <(grep -v '^#' "$ledger" 2>/dev/null)
   local prev_m=-1 prev_vn="" m2 stamp kind
@@ -692,6 +736,17 @@ mb_ledger_audit() {
     if [ "$m" -le "$prev_m" ]; then
       echo "  ✗ 号 $m 没有严格大于上一轮 $prev_m —— versionCode 会倒退（今天中午的病：同版本 -r 被静默跳过，adb 却回 Success）"; bad=1
     fi
+    # 身份里那个 `+fp6` 必须就是台账这行的构建输入指纹前 6 位（防止有人手改身份串冒充新内容）
+    case "$vn" in
+      *\+*)
+        if [ -n "${M_FP[$m]:-}" ]; then
+          # `+` 之后到 `·` 之前那 6 位才是身份里那个指纹：`${vn##*+}` 会连 `·agent` 一起吃进来，必须再切一刀
+          # （2026-12-02 实测被自己判红过一次：拿 `57831f·agent` 去比 `57831f`）。
+          idfp="${vn##*+}"; idfp="${idfp%%${MB_ID_SEP}*}"; idfp="${idfp:0:6}"
+          [ "${M_FP[$m]:0:6}" = "$idfp" ] || {
+            echo "  ✗ $vn 身份里的 +$idfp 与台账 buildInputFingerprint 前 6 位（${M_FP[$m]:0:6}）不等 —— 身份串里的指纹不是这台机算出来的那份"; bad=1; }
+        fi ;;
+    esac
     # 同一身份重复出现：只许是 --force-revision 抬的（该 M 必须带原因）
     if [ -n "${VN_SEEN[$vn]:-}" ]; then
       if [ -n "${M_REASON[$m]:-}" ]; then
@@ -708,7 +763,9 @@ mb_ledger_audit() {
       if printf '%s' "$vn" | grep -qE '[0-9]{8,}'; then
         echo "  ✗ 身份 $vn 里带 ≥8 位连续数字 —— 时间戳混进身份了（V1 禁止）"; bad=1
       fi
-      stamp="${vn%%${MB_ID_SEP}*}"; stamp="${stamp%-dirty}"
+      stamp="${vn%%${MB_ID_SEP}*}"; stamp="${stamp%-dirty*}"
+      # （`%-dirty*` 而不是 `%-dirty`：V1 补之后脏身份是 `…-dirty+57831f`，只剥 `-dirty` 会把 `+57831f`
+      #   当成 git 段留给下面比对 —— 2026-12-02 实测被自己的审计判红过一次「git 段是 3c47133-dirty+57831f」。）
       [ "${M_GIT[$m]-?}" = "$stamp" ] || { echo "  ✗ $vn 的 git 段是 $stamp，台账的 git 列却是 ${M_GIT[$m]-?} —— 两处不同源"; bad=1; }
     elif mb_is_legacy_identity "$vn"; then
       kind="legacy"
@@ -722,10 +779,15 @@ mb_ledger_audit() {
       kind="?"
       echo "  ✗ $vn 既不合新身份形状（$MB_ID_RE_CANON）也不合 legacy 形状 —— 台账里混进了不是本入口派生的身份"; bad=1
     fi
-    printf '  %-9s %-26s %-9s %-7s %-8s %-13s %s\n' "$m" "$vn" "${M_GIT[$m]-?}" \
+    printf '  %-9s %-28s %-9s %-7s %-8s %-13s %s\n' "$m" "$vn" "${M_GIT[$m]-?}" \
       "$([ "${M_SEALED[$m]:-0}" = 1 ] && echo "已出包" || echo "未出包")" \
       "$([ -n "${M_REASON[$m]:-}" ] && echo "强抬" || echo "$kind")" \
       "${M_SHA[$m]-}…" "${M_AT[$m]-（老行无审计时间）}"
+    # 强抬必须把**原因原文**念出来：谁抬的号、为什么抬，事后从 history 一眼查得到（不许只留一个"强抬"字）
+    if [ -n "${M_REASON[$m]:-}" ]; then
+      echo "            └ 强抬原因（原文）：${M_REASON[$m]}"
+      [ -n "${M_FP[$m]:-}" ] && echo "            └ 该轮构建输入指纹：${M_FP[$m]}"
+    fi
     prev_m="$m"; prev_vn="$vn"
   done
   echo "  （$rows 行 / $builds 次构建。V1 语义：**号是台账的函数不是墙钟的函数** —— 同一身份重复构建不落新行，"
@@ -992,12 +1054,15 @@ mb_cli() {
         d="$(mb_git_dirty_count "$root")" || d=""
         [ -n "$d" ] && { [ "$d" = "0" ] && dirty=0 || dirty=1; } || { dirty=1; echo "! 读不到 git 工作区状态 ⇒ 按脏处理（V4 的保守侧）" >&2; }
       fi
-      cn="$(mb_identity_of "$g" "$dirty" "$line")" || return 1
+      # 脏树 ⇒ 身份要并上构建输入指纹（V1 补）；这里现算一次，与构建侧同一函数同一口径
+      local vfp=""
+      [ "$dirty" = "1" ] && vfp="$(mb_build_input_fingerprint_hex 2>/dev/null || true)"
+      cn="$(mb_identity_of "$g" "$dirty" "$line" "${vfp:-}")" || return 1
       echo "git=$g"
       echo "dirty=$dirty"
       echo "lineId=$line"
       echo "versionName=$cn"
-      echo "身份来源规则：versionName=<git 短哈希>$([ "$dirty" = 1 ] && echo '[-dirty]')·<lineId>；**身份里没有时钟**"
+      echo "身份来源规则：versionName=<git 短哈希>$([ "$dirty" = 1 ] && echo '[-dirty+<构建输入指纹前 6 位>]')·<lineId>；**身份里没有时钟**（脏树并 +fp6 是 V1 补，lead 2026-12-02 拍板：内容变了身份必须跟着变）"
       if [ -n "$ledger" ]; then
         local base reuse src code
         base="$(mb_ledger_max_code "$ledger" ${extraLedgers[@]+"${extraLedgers[@]}"})"
