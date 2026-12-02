@@ -28,11 +28,26 @@
 # 只读命令：paths / verify / classify / identity / aapt-path —— 什么都不改，供任何一条线自查（等价 --check）。
 # ─────────────────────────────────────────────────────────────────────────────
 
-# 构建身份的形状：`<git 短哈希|unknown>-<12 位分钟戳 yyyyMMddHHmm>`（Asia/Shanghai）。
-# 12 位这个数字**不许改**：端侧 lib/features/me/build_number.dart 的 _gitStamp 认的就是
-# `^[0-9a-fA-F]{7,40}-\d{12}$`，改成 14 位（秒）会让屏幕上那一格被判成"没有 git 身份"（变灰、
-# hasGitIdentity=false），而那个文件不在本条线的改动面里。唯一性不靠秒，靠 ledger 预留（见 mb_reserve_identity）。
-MB_ID_RE='^[0-9a-fA-F]{7,40}-[0-9]{12}$|^unknown-[0-9]{12}$'
+# ── 构建身份的形状（V1，2026-12-02 老板拍板：「版本 = 内容的函数，不是构建的副产品」）──────
+# 定稿（tmp/version-management-plan.md 的 V1 + CONTRACTS.md「版本=内容的函数」条目）：
+#     versionName = <git 短哈希> + 「-dirty」(工作区脏时才有) + 「·<lineId>」
+#     例：`8098209·agent` / `8098209-dirty·agent`
+#     versionCode = **从台账派生的确定性整数**：同一 (commit, dirty, lineId) 若台账里已有 ⇒ 复用那个号（不 mint）；
+#                   新才取「台账历史最大值 + 1」，且必须**严格大于所有历史号**（倒退＝MIUI 静默跳过，踩过）。
+#   ⇒ **身份里一个时间戳都没有**。时间只进 sidecar / ledger 的审计字段（builtAt / mintedAt），不参与身份。
+# 为什么必须把 yyyyMMddHHmm 从身份里彻底拿掉（2026-12-02 实测）：一个 commit `8098209` 在同一天被连出
+#   三个版本号（29936423→29936547→29936679），`versionName` 跟着变 …-202612021427 / -202612021639 ——
+#   号与串都从**墙上时钟**派生 ⇒ 每重跑一次构建就"新出一版"，机器上/账本里/屏幕上三处都对不上账。
+# 端侧接缝（说清，别靠猜）：lib/features/me/build_number.dart 的 _gitStamp 只决定屏幕上那一格
+#   **变不变灰**（hasGitIdentity，纯样式），显示内容恒等于安装清单里的 versionName（label = versionName 空格 包名）
+#   ⇒ 换形状不会让那一格空白或崩，也不会谎报；它认不认新形状属 V2（build_info.dart）的改动面，本轮不动那个文件。
+MB_ID_SEP='·'                        # 中点 U+00B7：身份里"哪条线"的分隔符。不许换成 ASCII（会和 git 段的 `-` 混）
+MB_ID_RE_CANON='^([0-9a-fA-F]{7,40}|unknown)(-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
+# **只用于认旧物**：2026-12-02 之前那份 `<git>-<12 位分钟戳>` 仍是我们这条线编的（ledger 里有它的记录），
+# 换形状那一刻不许把自己的历史判成 foreign 再 mv 走 —— 那是拿刀砍自己上一轮。
+# **派生新身份一律走 MB_ID_RE_CANON**，拿 LEGACY 去 mint 就是违约（V1：身份里不许出现时间戳）。
+MB_ID_RE_LEGACY='^([0-9a-fA-F]{7,40}|unknown)-[0-9]{12}$'
+MB_ID_RE="$MB_ID_RE_CANON|$MB_ID_RE_LEGACY"
 # versionCode 上界：Android 硬上限 2^31-1。Google Play 另有 2_100_000_000 的上限，
 # 但本值只进 debug 变体（release 恒为 flutter.versionCode），走 adb 侧载，不碰 Play。
 MB_VERSION_CODE_MAX="${MB_VERSION_CODE_MAX:-2147483647}"
@@ -145,19 +160,18 @@ mb_badging() {
 mb_sha256() { [ -f "$1" ] && sha256sum "$1" | awk '{print $1}'; }
 mb_mtime()  { stat -c %Y "$1" 2>/dev/null || echo 0; }
 
-# ── 身份推导：一次构建 = 一个"预留的分钟" ────────────────────────────────────
-# 规则（写死，别处不许另算）：
-#   ① 身份的唯一来源是 epoch 分钟 M（UTC 计，显示按 Asia/Shanghai），versionCode = M 本身；
-#      versionName = <git 短哈希|unknown>-<M 在 Asia/Shanghai 的 yyyyMMddHHmm>。
-#      ⇒ 两者同源于同一个 M，永远不可能互相打脸，且可机检：versionCode*60 == epoch(versionName 的 12 位戳)。
-#   ② M 必须 **严格大于** ledger 里出现过的最大 M（见 mb_reserve_identity）。
-#      于是 versionCode **严格递增**（比要求的"单调不减"更强），versionName **每次必不同** ——
-#      即便同一分钟内连编、即便 NTP 把墙钟往回拨、即便 git HEAD 一字没动。
-#      （今天就是栽在"同一分钟 + 同一 HEAD"上：versionName 恒为 d9a49d8-202611301416，
-#        MIUI 的 PackageManager 把同版本 -r 静默跳过，adb 却照样回 Success。）
-#   ③ 取不到 git ⇒ git 段退 `unknown`，**时间戳照给**，绝不因为 git 缺失而让构建没身份、更不许让构建失败。
-#   溢出边界：M 现在 ≈ 2.99e7；到 MB_VERSION_CODE_MAX=2147483647 分钟是公元 6053 年，用不完。
-mb_epoch_minute_now() { echo $(( $(date +%s) / 60 )); }
+# ── 身份推导：**内容的函数**（V1，2026-12-02 重写；旧版"预留一个 epoch 分钟"的算法整体作废）──────
+# 规则（写死，别处不许另算；gradle 只认环境变量，绝不再自己算第二遍）：
+#   ① versionName = mb_identity_of <git短哈希> <dirty> <lineId> —— 只由这三样决定，**没有时钟参与**。
+#   ② versionCode 也是这三样的函数：
+#        台账里已登记过这个身份 ⇒ **复用**它的号（不 mint）—— 这就是"同一份内容重复构建不重 mint 号"那一刀；
+#        台账里没有          ⇒ 取「所有账本（本线 + 共用历史）历史最大值 + 1」，并机检它**严格大于**每一个历史号。
+#      倒退是禁区：设备上今天还见过 `1`，账本里已到 `29936679` 量级 ⇒ 任何倒退都会被 MIUI 的 PackageManager
+#      静默跳过（adb 照样回 Success），那是已经踩过一次、写进 B1/B2 的坑。
+#   ③ --force-revision <原因> 才允许"同一个身份再抬一号"：抬完仍是 max+1，并把原因写进台账（谁、为什么）。
+#   ④ 时间只出现在**审计字段**：sidecar 的 builtAt/mintedAt、台账行的时间列 —— 永不进身份、永不进 versionCode 的算法。
+#   溢出边界：现在 ≈ 2.99e7，上界 MB_VERSION_CODE_MAX=2147483647（Android 2^31-1），"每次真构建才 +1"用不完。
+mb_epoch_minute_now() { echo $(( $(date +%s) / 60 )); }   # **只给审计字段用**，不参与身份
 
 mb_git_short() {
   local root="$1" out=""
@@ -165,43 +179,74 @@ mb_git_short() {
   out="$(cd "$root" 2>/dev/null && timeout 10 git rev-parse --short HEAD 2>/dev/null | tr -d '[:space:]')" || out=""
   if printf '%s' "$out" | grep -qE '^[0-9a-fA-F]{7,40}$'; then echo "$out"; else echo unknown; fi
 }
-
-mb_stamp_of_minute() {  # epoch 分钟 → Asia/Shanghai 的 yyyyMMddHHmm
-  local m="$1"
-  TZ="$MB_TZ" date -d "@$(( m * 60 ))" +%Y%m%d%H%M 2>/dev/null || echo 000000000000
-}
-mb_minute_of_stamp() {  # 反向：yyyyMMddHHmm（Asia/Shanghai）→ epoch 分钟（机检 versionName↔versionCode 用）
-  local s="$1"
-  printf '%s' "$s" | grep -qE '^[0-9]{12}$' || return 1
-  local d="${s:0:4}-${s:4:2}-${s:6:2} ${s:8:2}:${s:10:2}"
-  local e; e="$(TZ="$MB_TZ" date -d "$d" +%s 2>/dev/null)" || return 1
-  [ $(( e % 60 )) -eq 0 ] || return 1
-  echo $(( e / 60 ))
+# 未提交改动条数（含未跟踪）。拿不到 git ⇒ 返回非零（**这不是"干净"**，调用方必须看得见"没查成"这件事）
+mb_git_dirty_count() {
+  local root="$1" out=""
+  command -v git >/dev/null 2>&1 || { echo ""; return 1; }
+  out="$(cd "$root" 2>/dev/null && timeout 15 git status --porcelain 2>/dev/null | head -400 | wc -l | tr -d ' ')" || return 1
+  printf '%s\n' "${out:-0}"
 }
 
-# 读 ledger 里用过的最大 M（没有 ledger 就当 0）
-mb_ledger_last_minute() {
-  local ledger="$1" last=0 m
-  [ -f "$ledger" ] || { echo 0; return 0; }
-  while IFS='|' read -r m _rest; do
+# 身份串的唯一算法（**唯一出口**：构建侧 / 机检 / 取证对账都从这里取，不许在别处拼字符串）
+mb_identity_of() {  # <git短哈希|unknown> <dirty 0|1> <lineId> → stdout
+  local git="${1:-unknown}" dirty="${2:-0}" line="${3:-agent}" s
+  printf '%s' "$git" | grep -qE '^([0-9a-fA-F]{7,40}|unknown)$' || { echo "✗ 非法 git 段：'$git'（只许 7–40 位十六进制或 unknown）" >&2; return 1; }
+  line="$(mb_valid_line_id "$line")" || return 1
+  case "$dirty" in (0|1) ;; *) echo "✗ 非法 dirty：'$dirty'（只许 0/1）" >&2; return 1 ;; esac
+  s="$git"; [ "$dirty" = "1" ] && s="${s}-dirty"
+  s="${s}${MB_ID_SEP}${line}"
+  printf '%s' "$s" | grep -qE "$MB_ID_RE_CANON" || { echo "✗ 派生出的身份不合规范形状（$MB_ID_RE_CANON）：$s" >&2; return 1; }
+  # 二次护栏：身份里不许出现任何"像时间戳"的东西（≥8 位连续数字）。V1 那句"身份里不许出现时间戳"就靠这条钉死。
+  if printf '%s' "$s" | grep -qE '[0-9]{8,}'; then
+    echo "✗ 身份里出现了 ≥8 位连续数字 —— 时间戳混进身份了（V1 禁止）：$s" >&2; return 1
+  fi
+  printf '%s\n' "$s"
+}
+mb_is_legacy_identity() { printf '%s' "${1:-}" | grep -qE "$MB_ID_RE_LEGACY"; }   # 只用于**认旧物**
+
+# ── 台账读取：所有账本一起看，否则"换目录 = 换账本 = 给自己发重复号"────────────────
+mb_ledger_rows() {   # <ledger> [额外只读账本…] → 数据行原文
+  local l
+  for l in "$@"; do [ -n "$l" ] && [ -f "$l" ] && grep -v '^#' "$l" 2>/dev/null; done
+  return 0
+}
+mb_ledger_max_code() {   # <ledger> [额外…] → 历史最大 versionCode（没账本 ⇒ 0）
+  local mx=0 m _r
+  while IFS='|' read -r m _r; do
     case "$m" in (''|*[!0-9]*) continue ;; esac
-    [ "$m" -gt "$last" ] && last="$m"
-  done < <(grep -v '^#' "$ledger" 2>/dev/null)
-  echo "$last"
+    [ "$m" -gt "$mx" ] && mx="$m"
+  done < <(mb_ledger_rows "$@")
+  echo "$mx"
 }
-# 多条线各有各的账本（line-scoped ledger + 共用 scratch 上的历史账本）。**预留必须同时看住它们**，
-# 否则换目录等于换账本 —— versionCode 会退回共用账本用过的分钟，又演"同版本 -r 被静默跳过"。
-mb_ledger_floor() {   # <ledger> [额外只读账本…] → 其中出现过的最大 M
-  local f=0 l m
-  for l in "$@"; do
-    [ -n "$l" ] && [ -f "$l" ] || continue
-    m="$(mb_ledger_last_minute "$l")"; [ "${m:-0}" -gt "$f" ] && f="$m"
-  done
-  echo "$f"
+# **复用**的真源：同一身份登记过的最大号（--force-revision 抬过号之后，这里返回的就是抬完那个号）
+mb_ledger_code_of_identity() {  # <versionName> <ledger> [额外…] → stdout；没登记过 ⇒ 空 + 非零
+  local vn="$1"; shift
+  local m c best=""
+  while IFS='|' read -r m c _rest; do
+    case "$m" in (''|*[!0-9]*) continue ;; esac
+    [ "$c" = "$vn" ] || continue
+    { [ -z "$best" ] || [ "$m" -gt "$best" ]; } && best="$m"
+  done < <(mb_ledger_rows "$@")
+  [ -n "$best" ] || return 1
+  echo "$best"
 }
-mb_ledger_has_version() {  # ledger 里是否已出现过这个 versionName（防同分钟/回拨重号）
-  local ledger="$1" vn="$2"
-  [ -f "$ledger" ] && grep -qE "^[0-9]+\|${vn//./\\.}\|" "$ledger"
+mb_ledger_code_taken_by_other() {  # <code> <versionName> <ledger> [额外…] → 0=这个号被别的身份占着
+  local want="$1" vn="$2" m c _r
+  while IFS='|' read -r m c _rest; do
+    case "$m" in (''|*[!0-9]*) continue ;; esac
+    if [ "$m" = "$want" ] && [ "$c" != "$vn" ]; then
+      echo "  ↳ 号 $m 在台账里属于身份 '$c'，不是 '$vn' —— 覆盖它就是把别人的登记抹掉" >&2; return 0
+    fi
+  done < <(mb_ledger_rows "$@")
+  return 1
+}
+mb_ledger_last_minute() { mb_ledger_max_code "$@"; }   # 兼容旧调用点：语义就是"历史最大号"
+mb_ledger_floor()       { mb_ledger_max_code "$@"; }
+mb_ledger_has_version() {  # <ledger> <versionName>
+  local ledger="$1" vn="$2" re
+  [ -f "$ledger" ] || return 1
+  re="^[0-9]+\|$(printf '%s' "$vn" | sed 's/[][\.^$*+?(){}|]/\\&/g')\|"
+  grep -qE "$re" "$ledger"
 }
 mb_ledger_has_version_any() {  # <versionName> <ledger> [额外账本…] → 任一账本登记过就 0
   local vn="$1"; shift
@@ -210,40 +255,164 @@ mb_ledger_has_version_any() {  # <versionName> <ledger> [额外账本…] → �
   return 1
 }
 
-# 预留一个身份：出参 MB_BUILD_ID / MB_VERSION_CODE / MB_ID_MINUTE / MB_ID_GIT / MB_ID_BUMP
-# 只算不写盘 —— 写 ledger 由 mb_ledger_record 在真正开编那一刻做（编失败也认账：号不许回收，回收就是重演今天的坑）。
-# 第 3 个参数起 = 额外的**只读**账本（共用 scratch 上的历史账本），一起参与"严格大于"与"不许重号"。
-mb_reserve_identity() {
-  local ledger="$1" git="$2"; shift 2
+# ── 派生本轮身份（**纯函数：只算不写盘**）───────────────────────────────────────
+# 写台账只发生在"真的开编那一刻"（mb_ledger_record，调用方负责）；**复用那一轮一个字都不写**。
+# 出参：MB_VERSION_NAME / MB_VERSION_CODE / MB_ID_SOURCE(reuse|mint|forced) / MB_ID_BASELINE / MB_ID_DIRTY / MB_ID_GIT / MB_ID_REASON
+mb_derive_identity() {  # <ledger> <git> <dirty 0|1> <lineId> [--force-revision <原因>] [额外只读账本…]
+  local ledger="$1" git="$2" dirty="${3:-0}" line="${4:-agent}"; shift 4 || true
+  local force=""
+  if [ "${1:-}" = "--force-revision" ]; then force="${2:-未给原因}"; shift 2; fi
   local -a extra=("$@")
-  local now last m vn guard=0
-  now="$(mb_epoch_minute_now)"; last="$(mb_ledger_floor "$ledger" ${extra[@]+"${extra[@]}"})"
-  m="$now"; [ "$last" -ge "$m" ] && m=$(( last + 1 ))
-  while mb_ledger_has_version_any "${git}-$(mb_stamp_of_minute "$m")" "$ledger" ${extra[@]+"${extra[@]}"}; do
-    m=$(( m + 1 )); guard=$(( guard + 1 ))
-    [ "$guard" -gt 1440 ] && { echo "✗ ledger 连续 1440 分钟重号，判定 ledger 被玩坏：$ledger" >&2; return 1; }
-  done
-  if [ "$m" -gt "$MB_VERSION_CODE_MAX" ]; then
-    echo "✗ versionCode=$m 超过上界 $MB_VERSION_CODE_MAX（2^31-1 分钟 ≈ 公元 6053 年，正常情况下撞不到）" >&2
-    return 1
+  local vn reused code baseline
+  vn="$(mb_identity_of "$git" "$dirty" "$line")" || return 1
+  baseline="$(mb_ledger_max_code "$ledger" ${extra[@]+"${extra[@]}"})"
+  reused="$(mb_ledger_code_of_identity "$vn" "$ledger" ${extra[@]+"${extra[@]}"})" || reused=""
+  if [ -n "$force" ]; then
+    code=$(( baseline + 1 )); MB_ID_SOURCE="forced"        # 显式重出一版，原因进台账
+  elif [ -n "$reused" ]; then
+    code="$reused"; MB_ID_SOURCE="reuse"                   # ← V1 的核心：号从**台账**来，不从时钟来
+  else
+    code=$(( baseline + 1 )); MB_ID_SOURCE="mint"
   fi
-  MB_ID_MINUTE="$m"; MB_ID_GIT="$git"; MB_ID_BUMP=$(( m - now ))
-  MB_VERSION_CODE="$m"
-  MB_BUILD_ID="${git}-$(mb_stamp_of_minute "$m")"
-  printf '%s' "$MB_BUILD_ID" | grep -qE "$MB_ID_RE" || {
-    echo "✗ 生成的 versionName 不合形状：$MB_BUILD_ID" >&2; return 1; }
+  printf '%s' "$code" | grep -qE '^[0-9]+$' || { echo "✗ 派生出的 versionCode 不是整数：'$code'" >&2; return 1; }
+  [ "$code" -le "$MB_VERSION_CODE_MAX" ] || {
+    echo "✗ versionCode=$code 超过上界 $MB_VERSION_CODE_MAX（Android 2^31-1）" >&2; return 1; }
+  if [ "$MB_ID_SOURCE" != "reuse" ]; then
+    [ "$code" -gt "$baseline" ] || {
+      echo "✗ versionCode=$code 没有严格大于历史最大值 $baseline —— 倒退就是今天中午那个坑（同版本 -r 被静默跳过）" >&2; return 1; }
+    mb_ledger_code_taken_by_other "$code" "$vn" "$ledger" ${extra[@]+"${extra[@]}"} && {
+      echo "✗ 台账被玩坏：$code 已被别的身份占用（见上面那行）" >&2; return 1; }
+  fi
+  MB_VERSION_NAME="$vn"; MB_VERSION_CODE="$code"; MB_ID_BASELINE="$baseline"
+  MB_ID_DIRTY="$dirty"; MB_ID_GIT="$git"; MB_ID_REASON="${force:-}"
+  MB_BUILD_ID="$vn"; export MB_BUILD_ID     # 老调用点仍读 MB_BUILD_ID：保留别名，但绝不制造第二个真源
   return 0
 }
 
-# ledger 一行：M|versionName|git|sha256|-|package   （sha 先占位 '-'，出包后由 mb_ledger_seal 补一行带 sha 的）
-mb_ledger_record() {
-  local ledger="$1" m="$2" vn="$3" git="$4" pkg="$5" tag="${6:-planned}"
-  mkdir -p "$(dirname "$ledger")" 2>/dev/null || true
-  printf '%s|%s|%s|-%s|%s|%s\n' "$m" "$vn" "$git" "" "$tag" "$pkg" >> "$ledger"
+# 能力清单的**规范形**（喂进构建输入指纹之前必须把随时间/工作区漂移的三项摘掉：
+# generatedAt / gitHead / sources —— 与 scripts/verify_capability_manifest.mjs 的 stripVolatile 同一口径，
+# 两处不同口径就会出现"机检说清单一样、指纹说输入变了"那种自相矛盾）。
+mb_capability_canonical() {
+  local raw; raw="$(mb_capability_emit 2>/dev/null)" || return 1
+  [ -n "$raw" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$raw" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for k in ("generatedAt", "gitHead", "sources"): d.pop(k, None)
+sys.stdout.write(json.dumps(d, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+' || return 1
+  else
+    printf '%s' "$raw" | "${MB_NODE:-node}" -e '
+let b = ""; process.stdin.on("data", (c) => (b += c)).on("end", () => {
+  const d = JSON.parse(b);
+  for (const k of ["generatedAt", "gitHead", "sources"]) delete d[k];
+  const rec = (v) => Array.isArray(v) ? v.map(rec)
+    : (v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, rec(v[k])])) : v);
+  process.stdout.write(JSON.stringify(rec(d)));
+});' || return 1
+  fi
+  return 0
 }
-mb_ledger_seal() {  # 出包成功后把 sha256 落到 ledger（作为"这颗包确实编出来过"的旁证）
-  local ledger="$1" m="$2" vn="$3" git="$4" sha="$5" pkg="$6"
-  printf '%s|%s|%s|%s|sealed|%s\n' "$m" "$vn" "$git" "$sha" "$pkg" >> "$ledger"
+
+# ── 构建输入指纹：「输入未变 ⇒ 不重编、不 mint」的那把尺子 ──────────────────────
+# 覆盖**真正进包体的东西**，一份都不许漏：
+#   · Dart 全部源文件（lib/**）—— capability 那套（Dart 侧 tier 注册表 / 工具常量与 builder /
+#     kBuiltinSkills / refreshSkills 调用点）本身就写在 Dart 里，被整体哈希覆盖；同时**再**把
+#     `verify_capability_manifest.mjs --emit` 那份清单原文喂进哈希（双保险：清单自己变了也算输入变了）；
+#   · 资源与清单：assets/**、pubspec.yaml/lock、analysis_options.yaml；
+#   · 原生侧：android/** 的 gradle 脚本与 src/main（身份注入、build_info 通道、AndroidManifest 都在那儿）；
+#   · 编译期注入：MB_BASE_URL / MB_APP_ID / MB_APP_ID_SUFFIX / MB_LINE_ID / 额外 flutter build 参数 —— 改一个字包体就不同。
+# 只按「路径 + 内容」算，不看 mtime / inode ⇒ 同一份内容重复算必然得到同一个值；这才配当"内容的函数"的尺子。
+# 算不出来一律**非零**：宁可不复用、重新编，也不许在没指纹的情况下冒充"输入未变"把旧产物端出去。
+mb_build_input_fingerprint() {   # → stdout 64 位十六进制；算不出来 ⇒ 非零
+  local root="${MB_PROJECT_ROOT:?MB_PROJECT_ROOT 没设，算不了构建输入指纹}"
+  local -a dirs=("$root/src/app/lib" "$root/src/app/assets" "$root/src/app/android")
+  local -a files=("$root/src/app/pubspec.yaml" "$root/src/app/pubspec.lock" "$root/src/app/analysis_options.yaml")
+  local f cap
+  # 能力清单先算（它是"输入没变"判据的一部分，也是 fail-fast 的点）—— **在管道之前**算，
+  # 否则失败时 return 发生在子 shell 里，函数返回不了非零（函数体整体挂管道 = 定义即执行，别再犯）。
+  cap="$(mb_capability_canonical 2>/dev/null)" || {
+    echo "✗ 算不出能力清单 ⇒ 构建输入指纹不完整：这一轮按「必须重编」处理，不许复用旧产物" >&2; return 1; }
+  {
+    for f in "${dirs[@]}"; do
+      [ -d "$f" ] || continue
+      # ── 排的是**构建区**，不是任何进包内容 ────────────────────────────────────
+      #   build/ .gradle/ .dart_tool/ .cxx/ .externalNativeBuild/ .kotlin/ 都是工具自己写的目录。
+      #   其中 .cxx 是 2026-12-02 补的：里面 66 个文件全是 CMake/NDK 主机侧构建系统文件（CMakeCache、CompilerId、
+      #     *.o、ninja 日志、configure_fingerprint.bin），**configure_fingerprint.bin 每次 configure 都被重写**，
+      #     没排它 ⇒ 同一份内容连跑两次指纹从 3e8ee458… 跳到 ba524134… ⇒「输入未变」永远判否 ⇒ V1 复用那条腿废掉，
+      #     而它废掉的代价正是"每次重跑发一个新版本号"（本条要根治的病）。它进不进包体？列 APK 583 条实测：
+      #     `cxx` 只命中 lib/arm64-v8a/libsherpa-onnx-cxx-api.so（一个 .so 名字里带 cxx），
+      #     configure_fingerprint / CMakeCache / ninja 均 **0 条**；仓内 CMakeLists.txt 与 .cpp 各 0 个，
+      #     那些 .so 全来自 pub 包 sherpa_onnx（由 pubspec.lock 钉死，lock 在集内）⇒ 排构建区没排掉任何内容。
+      #   GeneratedPluginRegistrant.java **留在集内**：由 pubspec.lock 决定、内容确定，插件注册表真进包体。
+      #   二进制只排 **gradle-wrapper.jar 这一个文件名**（工具二进制，不进包体）。过去这里排的是
+      #     ! -name '*.so' ! -name '*.aar' ! -name '*.jar' 一整**类别** —— 今天集内恰好只有 wrapper 一个命中所以没漏，
+      #     但哪天有人往 android/app/libs/ 丢一颗 .jar 或 jniLibs/*.so（那是真进包体的内容），旧写法就会把它静默
+      #     当成"不是输入" ⇒ 那才是"为了让复用腿绿而缩小指纹"。所以按文件名点杀，不按类别。
+      find "$f" -type f \
+        ! -path '*/build/*' ! -path '*/.gradle/*' ! -path '*/.dart_tool/*' \
+        ! -path '*/.cxx/*' ! -path '*/.externalNativeBuild/*' ! -path '*/.kotlin/*' \
+        ! -name 'local.properties' ! -name 'gradle-wrapper.jar' \
+        -print0 2>/dev/null
+    done
+    for f in "${files[@]}"; do [ -f "$f" ] && printf '%s\0' "$f"; done
+    true
+  } | sort -z | xargs -0 -r sha256sum 2>/dev/null
+  printf 'dart-define MB_BASE_URL=%s\n' "${MB_BASE_URL:-}"
+  printf 'dart-define MB_APP_ID=%s\n' "${MB_APP_ID:-}"
+  printf 'dart-define MB_APP_ID_SUFFIX=%s\n' "${MB_APP_ID_SUFFIX:-}"
+  printf 'mb lineId=%s apkBasename=%s\n' "${MB_LINE_ID-agent}" "${MB_APK_BASENAME-app-debug.apk}"
+  printf 'flutter-args %s\n' "${MB_FLUTTER_ARGS_FOR_FINGERPRINT:-}"
+  printf 'capability %s\n' "$cap"
+  return 0
+}
+# 上面那个函数体的输出经 this wrapper 收成一行 sha256（管道放在**调用处**，不进函数定义的括号里）
+mb_build_input_fingerprint_hex() { mb_build_input_fingerprint | sha256sum | awk '{print $1}'; }
+
+# ── V4：dirty 就是脏，脏包不许上老板点名的机器 ──────────────────────────────────
+# 两条判据**任一**命中就拒装：① 本轮工作区 gitDirty≠0；② 要装的这颗身份里带 -dirty。
+# 逃生口 MB_ALLOW_DIRTY=1 必须"申报"（日志里明写这是脏包、脏在哪、凭什么放行），不许静默放行。
+# 今天那次 gitDirty=7 是另一条线的 src/server/** 在制品把树弄脏的 —— 正说明这条必须有。
+mb_assert_install_allowed() {  # <versionName> [gitDirty 条数] → 0=放行；2=拒装（红字已打印）
+  local vn="${1:-}" dirty="${2:-0}"
+  printf '%s' "$dirty" | grep -qE '^[0-9]+$' || dirty=0
+  local isdirty=0 why=""
+  case "$vn" in
+    *"-dirty${MB_ID_SEP}"*) isdirty=1; why="要装的这颗身份里带 -dirty（$vn）" ;;
+  esac
+  if [ "$dirty" != "0" ]; then
+    isdirty=1; why="${why:+$why；}本轮工作区有 $dirty 个未提交改动（含未跟踪）"
+  fi
+  [ "$isdirty" = 0 ] && return 0
+  if [ "${MB_ALLOW_DIRTY:-0}" = "1" ]; then
+    printf '⚠ 【申报】本轮装的是**脏包**：%s\n' "$why" >&2
+    printf '⚠ 放行凭据 MB_ALLOW_DIRTY=1（V4 的逃生口）。屏幕上那一格会照实念 -dirty —— 这是要的效果，不许把它抹掉。\n' >&2
+    MB_DIRTY_DECLARED=1
+    return 0
+  fi
+  printf '✗ V4 拒装：dirty 就是脏 —— %s\n' "$why" >&2
+  printf '  脏包不许上老板点名的机器（今天那次 gitDirty=7 就是别人的在制品导致的 —— 装上去谁都不知道跑的到底是哪份代码）。\n' >&2
+  printf '  要确实装这一颗：显式加 MB_ALLOW_DIRTY=1，并在交活汇报里申报（谁批的、脏在哪几个文件）。\n' >&2
+  printf '  正路只有一条：把那 %s 个改动收进 HEAD（或撤销），让身份回到不带 -dirty 的那一颗。\n' "$dirty" >&2
+  return 2
+}
+
+# ── 台账一行：M|versionName|git|sha256|tag|package|原因|输入指纹|审计时间 ────────────
+# sha 先占位 '-'，出包后由 mb_ledger_seal 补一行带 sha 的。
+# **第 9 列那个时间是审计**（什么时候登记的），第 1 列那个号从台账派生、与墙钟无关 —— 时间不进身份。
+mb_ledger_record() {
+  local ledger="$1" m="$2" vn="$3" git="$4" pkg="$5" tag="${6:-planned}" reason="${7:-}" fp="${8:-}"
+  mkdir -p "$(dirname "$ledger")" 2>/dev/null || true
+  printf '%s|%s|%s|-%s|%s|%s|%s|%s|%s\n' "$m" "$vn" "$git" "" "$tag" "$pkg" \
+    "$(printf '%s' "$reason" | tr -d '|[:cntrl:]')" "${fp:-}" \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" >> "$ledger"
+}
+mb_ledger_seal() {  # 出包成功后把 sha256 落到 ledger（"这颗包确实编出来过"的旁证）
+  local ledger="$1" m="$2" vn="$3" git="$4" sha="$5" pkg="$6" fp="${7:-}"
+  printf '%s|%s|%s|%s|sealed|%s||%s|%s\n' "$m" "$vn" "$git" "$sha" "$pkg" \
+    "${fp:-}" "$(date '+%Y-%m-%dT%H:%M:%S%z')" >> "$ledger"
 }
 
 # ── sidecar：产物的自我证明 ───────────────────────────────────────────────────
@@ -253,7 +422,7 @@ mb_ledger_seal() {  # 出包成功后把 sha256 落到 ledger（作为"这颗包
 # 证不了"这颗包带了哪些能力"。能力清单由 `scripts/verify_capability_manifest.mjs --emit` 从**构建输入**算出来
 # （档位 / 工具 / skills，一律不读 UI），写进 sidecar，装包侧与闸门再拿当下的构建输入对账。
 # 装包侧按它核验 —— "文件名对不上内容"（今天真发生过）从此是机检项，不是靠人盯。
-MB_SIDECAR_FIELDS="sha256 versionName versionCode package mtime gitHead capability builtAt epochMinute builder apk size lineId authoritativePath scratchPath"
+MB_SIDECAR_FIELDS="sha256 versionName versionCode package mtime gitHead capability builtAt epochMinute builder apk size lineId authoritativePath scratchPath identitySource identityBaseline buildInputFingerprint reused mintedAt"
 
 mb_sidecar_path() { echo "$1.manifest.json"; }
 
@@ -285,10 +454,19 @@ mb_write_sidecar() {
   L+=("  \"gitHead\": \"$(mb_json "${MB_SC_GIT_HEAD:-}")\"")
   [ -n "${MB_SC_DIRTY:-}" ]    && L+=("  \"gitDirty\": \"$(mb_json "$MB_SC_DIRTY")\"")
   [ -n "${MB_SC_ARGS:-}" ]     && L+=("  \"argv\": \"$(mb_json "$MB_SC_ARGS")\"")
+  # epochMinute / builtAt / mintedAt 是**审计字段**（什么时候登记的），V1 之后**不再参与身份**：
+  # 老脚本时代 versionCode 就等于 epochMinute，那份恒等式只对 2026-12-02 之前的产物有意义。
   L+=("  \"epochMinute\": ${MB_SC_EPOCH_MINUTE:-0}")
   L+=("  \"builtAt\": \"$(mb_json "${MB_SC_BUILT_AT:-}")\"")
+  L+=("  \"mintedAt\": \"$(mb_json "${MB_SC_MINTED_AT:-}")\"")
   L+=("  \"builder\": \"$(mb_json "${MB_SC_BUILDER:-scripts/agent_build.sh}")\"")
   L+=("  \"appIdSuffix\": \"$(mb_json "${MB_SC_SUFFIX:-}")\"")
+  # ── V1 的自证三项：号从哪儿来、输入是哪一份、为什么重出（不重编的判据也在这儿）──
+  L+=("  \"identitySource\": \"$(mb_json "${MB_SC_ID_SOURCE:-unknown}")\"")        # reuse|mint|forced（从台账算出来的，不是猜的）
+  L+=("  \"identityBaseline\": ${MB_SC_ID_BASELINE:-0}")                          # mint 那一刻台账里的历史最大号
+  [ -n "${MB_SC_ID_REASON:-}" ] && L+=("  \"revisionReason\": \"$(mb_json "$MB_SC_ID_REASON")\"")
+  L+=("  \"buildInputFingerprint\": \"$(mb_json "${MB_SC_INPUT_FINGERPRINT:-}")\"")
+  L+=("  \"reused\": $([ "${MB_SC_REUSED:-0}" = "1" ] && echo true || echo false)")
   # 下面三项是"这条线一个权威产物目录"的机检依据：一颗包在 sidecar 里自报它**应该**躺在哪儿，
   # 校验侧就能认出"躺在共用 scratch 上的那颗不是它"（今天的装错包形状）。
   L+=("  \"lineId\": \"$(mb_json "${MB_SC_LINE_ID:-${MB_LINE_ID-agent}}")\"")
@@ -296,7 +474,7 @@ mb_write_sidecar() {
   L+=("  \"scratchPath\": \"$(mb_json "${MB_SC_SCRATCH_PATH:-}")\"")
   L+=("  \"capability\": $cap")
   L+=("  \"capabilitySource\": \"$(mb_json "${MB_SC_CAPABILITY_SOURCE:-scripts/verify_capability_manifest.mjs --emit（从构建输入算，不读 UI）}")\"")
-  L+=("  \"identityRule\": \"versionCode=epochMinute=minutesSinceUnixEpoch; versionName=gitShort-yyyyMMddHHmm(Asia/Shanghai); 同一 M 派生，恒等式 versionCode*60==epoch(versionName 戳)\"")
+  L+=("  \"identityRule\": \"V1（2026-12-02 起）：versionName=<gitShort7>[-dirty]·<lineId>；versionCode=台账派生的确定性整数（同一 (commit,dirty,line) 复用台账里的号，新的才取历史最大+1）。身份里没有时钟。epochMinute/builtAt/mintedAt 只是审计。旧产物（<git>-<12 位分钟戳>）仍按 legacy 形状认，但不再派生。\"")
   local body="" line
   for line in "${L[@]}"; do
     [ -n "$body" ] && body+=$',\n'
@@ -458,55 +636,278 @@ mb_classify() {
   return 0
 }
 
-# 审计 ledger 的单调性：M 必须**严格递增**、versionName 不许重号、每条的 12 位戳必须能解回自己的 M。
-# 这是"构建号随 HEAD 推进"的**机检证据**（今天下午靠人眼盯 lastUpdateTime 是盯不出来的）。
-# 同一次构建在 ledger 里有两行：`planned`（预留那一刻）与 `sealed`（出包成功补的 sha）—— 同一个 M 的
-# 两行算**一次**构建，不能当成重号。只有 planned 没有 sealed = 那次构建没出包（失败），照样占号不许回收。
-# 返回 0=单调性成立；1=发现倒退/重号/戳号不符
+# ── legacy 助手：只服务 2026-12-02 之前那批 `<git>-<12 位分钟戳>` 产物（认旧物，不派新号）────
+mb_stamp_of_minute() {  # epoch 分钟 → Asia/Shanghai 的 yyyyMMddHHmm（只给审计字段用）
+  local m="$1"
+  TZ="$MB_TZ" date -d "@$(( m * 60 ))" +%Y%m%d%H%M 2>/dev/null || echo 000000000000
+}
+mb_minute_of_stamp() {  # 反向：yyyyMMddHHmm（Asia/Shanghai）→ epoch 分钟。只用于审计 legacy 行
+  local s="$1"
+  printf '%s' "$s" | grep -qE '^[0-9]{12}$' || return 1
+  local d="${s:0:4}-${s:4:2}-${s:6:2} ${s:8:2}:${s:10:2}"
+  local e; e="$(TZ="$MB_TZ" date -d "$d" +%s 2>/dev/null)" || return 1
+  [ $(( e % 60 )) -eq 0 ] || return 1
+  echo $(( e / 60 ))
+}
+
+# 审计台账：**内容派生时代**的单调性（V1 重写）—— 机检证据，不靠人眼盯 lastUpdateTime。
+# 行格式：`M|versionName|git|sha256|tag|package|原因|输入指纹|审计时间`
+# 一次构建 = 一个不同的 M（`planned` 预留那一刻 + `sealed` 出包成功补 sha ⇒ 同一个 M 的两行算**一次**）。
+#   只有 planned 没有 sealed = 那次构建没出包（失败），照样占号不许回收（回收号就是重演"同版本被跳过"）。
+# 现在咬死的是这四条（旧版那条"12 位戳必须解回 M"只对 legacy 行还成立，新身份里根本不许有戳）：
+#   ① M 必须**严格递增**（登记顺序上），任何倒退/重号 = 红；
+#   ② 每个 M 只能属于一个身份（同一个 M 登记两个 versionName = 有人在别处另算身份 = 红）；
+#   ③ **同一个身份可以有第二个 M，但只许是被 --force-revision 抬出来的**（该 M 必须带原因），
+#      否则就是"同一份内容被 mint 了两个号" —— 那正是今天一个 commit 连出三个号的形状 = 红；
+#   ④ 身份形状：新行必须合 MB_ID_RE_CANON 且**不含 ≥8 位连续数字**（时间戳混进身份 = 红）；
+#      legacy 行（`<git>-<12 位分钟戳>`）继续验"戳能解回自己的 M"，验不过 = 红。
+# 返回 0=成立；1=发现倒退/重号/无因重出/身份里带时间戳
 mb_ledger_audit() {
   local ledger="$1"
   if [ ! -f "$ledger" ]; then echo "· ledger 还没有（$ledger 不存在）—— 还没通过本脚本构建过"; return 0; fi
   local bad=0 rows=0 builds=0
   local -a M_LIST=()
-  local -A M_VN=() M_GIT=() M_SHA=() M_SEALED=()
-  local m vn git sha tag pkg
-  while IFS='|' read -r m vn git sha tag pkg; do
+  local -A M_VN=() M_GIT=() M_SHA=() M_SEALED=() M_REASON=() M_FP=() M_AT=() VN_SEEN=()
+  local m vn git sha tag pkg reason fp at
+  while IFS='|' read -r m vn git sha tag pkg reason fp at _rest; do
     case "$m" in (''|'#'*|*[!0-9]*) continue ;; esac
     rows=$(( rows + 1 ))
     if [ -n "${M_VN[$m]:-}" ] && [ "${M_VN[$m]}" != "$vn" ]; then
-      echo "  ✗ 同一个 M=$m 登记了两个 versionName（${M_VN[$m]} / $vn）—— 号与串不同源，一定是有人在别处另算了身份"
-      bad=1
+      echo "  ✗ 同一个号 $m 登记了两个身份（${M_VN[$m]} / $vn）—— 号与串不同源，一定是有人在别处另算了身份"; bad=1
     fi
-    M_VN[$m]="$vn"; M_GIT[$m]="${git:-?}"; M_SEALED[$m]="$([ "${tag:-}" = sealed ] && echo 1 || echo "${M_SEALED[$m]:-0}")"
+    M_VN[$m]="$vn"; M_GIT[$m]="${git:-?}"
+    M_SEALED[$m]="$([ "${tag:-}" = sealed ] && echo 1 || echo "${M_SEALED[$m]:-0}")"
+    [ -n "${reason:-}" ] && M_REASON[$m]="$reason"
+    [ -n "${fp:-}" ]     && M_FP[$m]="$fp"
+    [ -n "${at:-}" ]     && M_AT[$m]="$at"
     [ -n "${sha:-}" ] && [ "${sha:-}" != "-" ] && M_SHA[$m]="$sha"
     case " ${M_LIST[*]-} " in *" $m "*) ;; *) M_LIST+=("$m") ;; esac
   done < <(grep -v '^#' "$ledger" 2>/dev/null)
-  local prev_m=-1 prev_vn="" m2 stamp
-  printf '  %-11s %-24s %-9s %-9s %s\n' "epoch分钟" "versionName" "git" "出包" "sha256(前 12)"
+  local prev_m=-1 prev_vn="" m2 stamp kind
+  printf '  %-9s %-26s %-9s %-7s %-8s %-13s %s\n' "号(M)" "versionName" "git" "出包" "来源" "sha256(前12)" "登记时间(审计)"
   for m in "${M_LIST[@]:-}"; do
     [ -n "$m" ] || continue
     builds=$(( builds + 1 ))
-    vn="${M_VN[$m]}"; stamp="${vn#*-}"
+    vn="${M_VN[$m]}"
     if [ "$m" -le "$prev_m" ]; then
-      echo "  ✗ M=$m 没有严格大于上一轮 $prev_m —— versionCode 会倒退（今天中午的病：同版本 -r 被静默跳过）"; bad=1
+      echo "  ✗ 号 $m 没有严格大于上一轮 $prev_m —— versionCode 会倒退（今天中午的病：同版本 -r 被静默跳过，adb 却回 Success）"; bad=1
     fi
-    if [ -n "$prev_vn" ] && [ "$vn" = "$prev_vn" ]; then
-      echo "  ✗ versionName 重号：$vn 出现了不止一次"; bad=1
-    fi
-    if m2="$(mb_minute_of_stamp "$stamp")"; then
-      [ "$m2" = "$m" ] || { echo "  ✗ $vn 的 12 位戳解出 M=$m2，与登记的 M=$m 不符"; bad=1; }
+    # 同一身份重复出现：只许是 --force-revision 抬的（该 M 必须带原因）
+    if [ -n "${VN_SEEN[$vn]:-}" ]; then
+      if [ -n "${M_REASON[$m]:-}" ]; then
+        echo "  · 身份 $vn 的第二版：号 $m（原因：${M_REASON[$m]}）—— --force-revision 显式抬的，合规"
+      else
+        echo "  ✗ 身份 $vn 被登记了两个号（${VN_SEEN[$vn]} / $m）却没有 --force-revision 的原因 —— 同一份内容 mint 出两版，正是今天一个 commit 三个号的形状"; bad=1
+      fi
     else
-      echo "  ✗ $vn 的 12 位戳解不出时刻（应为 yyyyMMddHHmm，Asia/Shanghai）"; bad=1
+      VN_SEEN[$vn]="$m"
     fi
-    local ssha="${M_SHA[$m]-}"
-    printf '  %-11s %-24s %-9s %-9s %s\n' "$m" "$vn" "${M_GIT[$m]-?}" \
-      "$([ "${M_SEALED[$m]:-0}" = 1 ] && echo "已出包" || echo "未出包")" "${ssha:0:12}"
+    # 身份形状（新行 vs legacy 行分开验）
+    if printf '%s' "$vn" | grep -qE "$MB_ID_RE_CANON"; then
+      kind="V1"
+      if printf '%s' "$vn" | grep -qE '[0-9]{8,}'; then
+        echo "  ✗ 身份 $vn 里带 ≥8 位连续数字 —— 时间戳混进身份了（V1 禁止）"; bad=1
+      fi
+      stamp="${vn%%${MB_ID_SEP}*}"; stamp="${stamp%-dirty}"
+      [ "${M_GIT[$m]-?}" = "$stamp" ] || { echo "  ✗ $vn 的 git 段是 $stamp，台账的 git 列却是 ${M_GIT[$m]-?} —— 两处不同源"; bad=1; }
+    elif mb_is_legacy_identity "$vn"; then
+      kind="legacy"
+      stamp="${vn#*-}"
+      if m2="$(mb_minute_of_stamp "$stamp")"; then
+        [ "$m2" = "$m" ] || { echo "  ✗ $vn 的 12 位戳解出 M=$m2，与登记的 M=$m 不符"; bad=1; }
+      else
+        echo "  ✗ $vn 的 12 位戳解不出时刻（legacy 行应为 yyyyMMddHHmm，Asia/Shanghai）"; bad=1
+      fi
+    else
+      kind="?"
+      echo "  ✗ $vn 既不合新身份形状（$MB_ID_RE_CANON）也不合 legacy 形状 —— 台账里混进了不是本入口派生的身份"; bad=1
+    fi
+    printf '  %-9s %-26s %-9s %-7s %-8s %-13s %s\n' "$m" "$vn" "${M_GIT[$m]-?}" \
+      "$([ "${M_SEALED[$m]:-0}" = 1 ] && echo "已出包" || echo "未出包")" \
+      "$([ -n "${M_REASON[$m]:-}" ] && echo "强抬" || echo "$kind")" \
+      "${M_SHA[$m]-}…" "${M_AT[$m]-（老行无审计时间）}"
     prev_m="$m"; prev_vn="$vn"
   done
-  echo "  （$rows 行 / $builds 次构建；M 严格递增 ⇒ versionCode 单调不减（实际严格递增），versionName 每轮必不同）"
+  echo "  （$rows 行 / $builds 次构建。V1 语义：**号是台账的函数不是墙钟的函数** —— 同一身份重复构建不落新行，"
+  echo "    所以这里出现两个同号的身份就必须是 --force-revision；号必须严格大于它之前的每一个号。）"
   return "$bad"
 }
 
+# ── V3：前台用户可用性（2026-12-02 K90 实物逼出来的那一条）───────────────────────
+# 一句话：**adb 回 Success 不算装上，versionName/versionCode/lastUpdateTime 三项全绿也不算装上** ——
+# 真机实测（2026-12-02 18:31，`adb -s 100.75.247.55:5555`，serial 43328e37，Android 17）：
+#     User 0:  … installed=false … stopped=true notLaunched=true …     ← 而前台就是这个 User 0
+#     User 10: … installed=true  … notLaunched=true …
+#     pm path com.musicbox.musicbox.agent  → **空**（前台用户没有这份代码路径）
+# 而老回读的 `device_grep()` 只喂 `versionName=|versionCode=|lastUpdateTime=`，**`User 0:`/`User 10:`
+# 从未进过 pattern、也从未进过任何变量** ⇒ 三项全绿而前台 installed=false 时**必然回绿** ——
+# 这是结构性的，不是运气（正文见 CONTRACTS.md「版本=内容的函数」条目里钉的那句）。
+#
+# 本节的定位：**唯一一份解析，两处共用** ——
+#   ① `scripts/agent_build.sh --install` 的回读五件套（真闸门）；
+#   ② `node scripts/verify_capability_manifest.mjs --self-test` 的 per-user 档（execFileSync 调这里）。
+# 判词只此一处。两处各写一份就会回到"构建侧说绿、自测侧说绿、设备上是红的"那种三方各说各话。
+#
+# **实物禁令**（本条与 V1/V2 同级）：`tmp/evidence/<机>-<身份>/dumpsys-peruser.txt` 不存在 ⇒
+#   那条判词**不许存在**，`--self-test` 里那两档也不许存在，并且必须明打明写
+#   「per-user 判档：未做（缺 dumpsys-peruser.txt 实物）」—— 不许静默 rc=0 让下一轮读成"过了"。
+#   自测喂的是**这份实物**，不是照着记忆敲的字面串。
+#
+# 解析必须同时吃两种形状（K40 是 Android 13、K90 是 17，只吃一种必在另一台假绿）：
+#   单行式（K90 实物）：`    User 0: ceDataInode=-1 … installed=false … notLaunched=true …`
+#   块状式（13+ 的写法）：`    User 0:` 换行后缩进行里逐条 `installed=true` / `notLaunched=false`
+# 坑（**实物里就有**，不许当没看见）：`Queries:` → `queryable via interaction:` 段里同样印着 `User 0:`，
+#   那一种**不带** installed= ⇒ "看得见这个 user"必须是"认得出 installed=/notLaunched= 字段"，
+#   否则就是拿一个无关段落里的 User 块当设备状态，那是另一种形状的假绿。
+
+# 解析一份 dumpsys 原文里某个用户的安装态。出参一律 key=value，bash 与 node 都能吃。
+mb_peruser_parse() {  # <dumpsys 文件|'-'> <用户号>
+  local src="$1" want="$2"
+  [ -n "$want" ] || { echo "✗ mb_peruser_parse 要带用户号" >&2; return 2; }
+  printf '%s' "$want" | grep -qE '^[0-9]+$' || { echo "✗ 用户号必须是整数：'$want'" >&2; return 2; }
+  local in
+  if [ "$src" = "-" ]; then in="-"; else
+    [ -f "$src" ] || { echo "✗ 没有这份 dumpsys：$src" >&2; return 2; }
+    in="$src"
+  fi
+  awk -v want="$want" '
+    function val(line, key,   s) {                 # 取 key=<到下一个空格>
+      if (match(line, key "=[^ \t]*")) { s = substr(line, RSTART, RLENGTH); sub(/^[^=]*=/, "", s); return s }
+      return "missing"
+    }
+    function has(line, key) { return index(line, key "=") > 0 }
+    {
+      line = $0
+      if (line ~ /^[ \t]*$/) next
+      if (match(line, /[^ \t]/)) ind = RSTART - 1; else next
+      if (line ~ /^[ \t]*User [0-9]+:/) {
+        match(line, /User [0-9]+:/); tok = substr(line, RSTART, RLENGTH); gsub(/[^0-9]/, "", tok); cur = tok + 0
+        seen[cur] = 1; users = users " " cur
+        inblk = 1; bi = ind
+        if (has(line, "installed"))   { inst[cur] = val(line, "installed");   fields[cur] = 1; shape[cur] = "single-line" }
+        if (has(line, "notLaunched")) { nl[cur]   = val(line, "notLaunched"); fields[cur] = 1; shape[cur] = "single-line" }
+        if (has(line, "stopped"))     { st[cur]   = val(line, "stopped") }
+        next
+      }
+      if (inblk == 1 && cur != "") {
+        if (ind <= bi) { inblk = 0; next }
+        if (has(line, "installed"))   { inst[cur] = val(line, "installed");   fields[cur] = 1; shape[cur] = "block" }
+        if (has(line, "notLaunched")) { nl[cur]   = val(line, "notLaunched"); fields[cur] = 1; shape[cur] = "block" }
+        if (has(line, "stopped"))     { st[cur]   = val(line, "stopped") }
+        if (has(line, "dataDir"))     { dd[cur]   = val(line, "dataDir") }
+      }
+    }
+    END {
+      w = want + 0
+      printf "user=%s\n", want
+      printf "seen=%s\n", (w in seen) ? 1 : 0
+      printf "fields=%s\n", (w in fields) ? 1 : 0
+      printf "installed=%s\n", (w in inst) ? inst[w] : "missing"
+      printf "notLaunched=%s\n", (w in nl) ? nl[w] : "missing"
+      printf "stopped=%s\n", (w in st) ? st[w] : "missing"
+      printf "dataDir=%s\n", (w in dd) ? dd[w] : "missing"
+      printf "shape=%s\n", (w in shape) ? shape[w] : "none"
+      printf "users_seen=%s\n", (users == "" ? "none" : users)
+    }
+  ' "$in"
+}
+
+# 装包侧的合取式判词：**装成功 = (设备上身份 == 本轮身份) ∧ (前台 user installed=true ∧ notLaunched=false)**
+# 判红条件（按方案定稿）：前台用户 `installed=false` **或** 整份 dumpsys 里没有 `User <前台>` 那种带字段的块。
+# 判红时**打出但绝不执行**处置命令 —— 状态归人改（同"quarantine 只 mv 不 rm"、"撞锁只让路不杀人"）。
+# 返回：0=前台真跑得起来；1=判红（红字与可复制命令已打印）
+mb_peruser_judge() {  # <dumpsys 文件|-> <前台用户号> <adb目标> <包名> [机器标签]
+  local src="$1" fu="$2" target="$3" pkg="$4" machine="${5:-device}"
+  local k v installed="missing" notlaunched="missing" seen=0 fields=0 shape="none" users="none"
+  local parsed
+  parsed="$(mb_peruser_parse "$src" "$fu")" || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      installed) installed="$v" ;; notLaunched) notlaunched="$v" ;;
+      seen) seen="$v" ;; fields) fields="$v" ;;
+      shape) shape="$v" ;; users_seen) users="$v" ;;
+    esac
+  done <<EOF
+$parsed
+EOF
+  MB_PERUSER_SEEN="$seen"; MB_PERUSER_FIELDS="$fields"; MB_PERUSER_INSTALLED="$installed"
+  MB_PERUSER_NOT_LAUNCHED="$notlaunched"; MB_PERUSER_SHAPE="$shape"; MB_PERUSER_USERS="$users"
+  MB_PERUSER_CMD="adb -s $target shell pm install-existing --user $fu $pkg"
+  if [ "$seen" != "1" ]; then
+    printf '✗ V3 判红：整份 dumpsys 里**没有** `User %s` 这一块（这份转储里出现过的用户：%s）—— 这台的前台用户根本没被登记\n' "$fu" "$users" >&2
+  elif [ "$fields" != "1" ]; then
+    printf '✗ V3 判红：`User %s` 那块里认不出 installed= / notLaunched= 字段（shape=%s）—— 那不是安装态块（实物里 `Queries:` 段就有这种诱饵），不能当"装上了"\n' "$fu" "$shape" >&2
+  elif [ "$installed" != "true" ]; then
+    printf '✗ V3 判红：前台用户 User %s 的 installed=%s（notLaunched=%s, shape=%s）—— adb 回 Success 也不算装上，这台现在跑不起来\n' "$fu" "${installed}" "$notlaunched" "$shape" >&2
+  elif [ "$notlaunched" != "false" ]; then
+    printf '✗ V3 判红：前台用户 User %s installed=true 但 notLaunched=%s —— 这颗在该用户名下从没起过一次，"装成功 = 真跑得起来"这条不成立\n' "$fu" "$notlaunched" >&2
+  else
+    printf '✓ V3 通过：前台用户 User %s installed=true ∧ notLaunched=false（解析形状：%s）\n' "$fu" "$shape"
+    return 0
+  fi
+  printf '  ↳ 这台机器上现在出现过的用户块：%s\n' "$users" >&2
+  printf '  ↳ 处置命令（**状态归人改，本脚本只打印、绝不执行**，与"quarantine 只 mv 不 rm"同一条纪律）：\n' >&2
+  printf '        %s\n' "$MB_PERUSER_CMD" >&2
+  printf '    执行前后各回读一次并留两帧原文（前：installed=false；后：installed=true ∧ notLaunched=false）。\n' >&2
+  printf '    只许作用在本条线这一颗 %s 上；别的线的包一颗都不许 uninstall / pm clear。\n' "$pkg" >&2
+  return 1
+}
+
+# 两路"前台用户"回读 —— **两路都要打进日志，不许只留一个数**（方案 V3 定稿的硬要求）。
+# 主判据取 `am get-current-user`（装包侧真正影响 pm 安装态的那一路），`mCurrentUser` 作旁证；
+# **两路不一致 ⇒ 判红**（不许自动挑一个顺眼的，那是拿猜测当设备状态）。
+mb_foreground_users() {  # <adb 可执行> <adb目标> → 0=两路一致（MB_FU_PRIMARY 可用）；1=不一致或读不出
+  local adb_bin="$1" target="$2" r1="" r2=""
+  r1="$("$adb_bin" -s "$target" shell am get-current-user 2>&1 | tr -d '\r[:space:]')" || r1=""
+  r2="$("$adb_bin" -s "$target" shell dumpsys activity users 2>&1 | tr -d '\r' | grep -m1 'mCurrentUser' | tr -d '[:space:]')" || r2=""
+  MB_FU_PRIMARY_RAW="$r1"; MB_FU_SECONDARY_RAW="$r2"
+  MB_FU_PRIMARY="$(printf '%s' "$r1" | sed -n 's/^\([0-9]\{1,3\}\)$/\1/p')"
+  MB_FU_SECONDARY="$(printf '%s' "$r2" | sed -n 's/.*mCurrentUser[A-Za-z]*:\([0-9]\{1,3\}\).*/\1/p')"
+  printf '· 前台用户两路回读（都原样贴，不许只留一个数）：\n'
+  printf '    am get-current-user                        → %s\n' "${r1:-（读不出来）}"
+  printf '    dumpsys activity users | grep mCurrentUser → %s\n' "${r2:-（读不出来）}"
+  if [ -z "$MB_FU_PRIMARY" ]; then printf '✗ 前台用户读不出（am get-current-user=%s）—— 判红，不许猜一个用户号继续\n' "${r1:-空}" >&2; return 1; fi
+  if [ -n "$MB_FU_SECONDARY" ] && [ "$MB_FU_PRIMARY" != "$MB_FU_SECONDARY" ]; then
+    printf '✗ 两路前台用户不一致（%s vs %s）—— 判红。这台在用第二空间/分身这类东西，先查清再装，不许自动选一路\n' "$MB_FU_PRIMARY" "$MB_FU_SECONDARY" >&2
+    return 1
+  fi
+  return 0
+}
+
+# 取证先于动作（死规矩）：把设备侧的原始回读**原样重定向**落盘，文件头记下命令原文 / adb 目标 / 两路前台 / 时间戳。
+# 这份东西同时是 `--self-test` 的喂食源 —— 自测喂实物，不喂记忆里敲的字面串。
+mb_evidence_dir() {  # <机器标签> <身份> → 目录（不创建）
+  local tag="${1:-device}" id="${2:-unknown}"
+  printf '%s/%s-%s\n' "${MB_EVIDENCE_ROOT:-${MB_PROJECT_ROOT:-$PWD}/tmp/evidence}" \
+    "$(printf '%s' "$tag" | tr -c 'A-Za-z0-9._-' '-')" \
+    "$(printf '%s' "$id"  | tr -c 'A-Za-z0-9._·-' '-')"
+}
+mb_evidence_capture() {  # <输出文件> <adb 可执行> <adb目标> <包名> <阶段标签> → 0=落盘成功
+  local out="$1" adb_bin="$2" target="$3" pkg="$4" stage="${5:-pre-action}"
+  mkdir -p "$(dirname "$out")" 2>/dev/null || { echo "✗ 建不出取证目录：$(dirname "$out")" >&2; return 1; }
+  {
+    printf '### MusicBox V3 取证（原样重定向，一个字节没加工）\n'
+    printf '### 阶段：%s\n' "$stage"
+    printf '### 取证时间戳（本机 %s）：%s\n' "${MB_TZ:-Asia/Shanghai}" "$(date '+%F %T %z')"
+    printf '### adb 可执行：%s            adb 目标：%s            包名：%s\n' "$adb_bin" "$target" "$pkg"
+    printf '### 本机 adb 侧设备状态：%s\n' "$("$adb_bin" -s "$target" get-state 2>&1 | tr -d '\r')"
+    printf '### 命令原文：adb -s %s shell am get-current-user\n' "$target"
+    printf '### 命令原文：adb -s %s shell dumpsys activity users | grep mCurrentUser\n' "$target"
+    printf '### 两路前台用户回读：am get-current-user=%s | mCurrentUser=%s\n' \
+      "${MB_FU_PRIMARY_RAW:-未读}" "${MB_FU_SECONDARY_RAW:-未读}"
+    printf '### 前台用户（本份实物自述，自测与判词都从这里取，不敲字面串）：%s\n' "${MB_FU_PRIMARY:-未读}"
+    printf '### 命令原文：adb -s %s shell pm list packages | grep -i musicbox\n--- pm list packages 原文 ---\n' "$target"
+    "$adb_bin" -s "$target" shell pm list packages 2>&1 | grep -i musicbox
+    printf '### 命令原文：adb -s %s shell pm path %s\n--- pm path 原文（空＝前台用户没有这份代码路径，V3 的形状之一）---\n' "$target" "$pkg"
+    "$adb_bin" -s "$target" shell pm path "$pkg" 2>&1
+    printf '### 命令原文：adb -s %s shell dumpsys package %s\n--- dumpsys package 原文（逐字，未过滤）---\n' "$target" "$pkg"
+    "$adb_bin" -s "$target" shell dumpsys package "$pkg" 2>&1
+  } > "$out" 2>&1 || { echo "✗ 取证落盘失败：$out" >&2; return 1; }
+  [ -s "$out" ] || { echo "✗ 取证文件是空的：$out —— 空的实物不算实物" >&2; return 1; }
+  printf '· 取证已落盘（%s 阶段）：%s（%s 字节）\n' "$stage" "$out" "$(stat -c %s "$out" 2>/dev/null || echo '?')"
+  printf '· 这份实物就是 V3 那条判词的存在前提；它不存在 ⇒ 那条判词与 --self-test 的那两档都不许存在。\n'
+  return 0
+}
 # ── 互斥：同一条产物路径上，同一时刻只许有一条线在编 ─────────────────────────
 # 15:02 那次"别人往共用路径放了颗包、被我们的构建按设计删掉"的根因之一就是**并发**：
 # 两条线同时写 build/app/outputs/flutter-apk/app-debug.apk。reserve 也可能被并发打穿
@@ -580,11 +981,47 @@ mb_cli() {
   case "$cmd" in
     aapt-path) mb_resolve_aapt || { echo "✗ 找不到 aapt（给 MB_AAPT=/path/to/aapt，或 MB_LOCAL_PROPERTIES=…/local.properties）" >&2; return 3; } ;;
     identity)
-      local root="${1:-$PWD}"
-      echo "git=$(mb_git_short "$root")"
-      echo "epochMinute=$(mb_epoch_minute_now)"
-      echo "versionName 预览=$(mb_git_short "$root")-$(mb_stamp_of_minute "$(mb_epoch_minute_now)")"
-      echo "versionCode 预览=$(mb_epoch_minute_now)（= epoch 分钟，上界 $MB_VERSION_CODE_MAX）"
+      # 只读预览：**没有时钟参与**。同一份内容重复跑，输出必须逐字一样（这是 V1 的机检面，
+      # scripts/verify_capability_manifest.mjs --self-test 的「同 commit 重跑必须同身份」那一档就调这条）。
+      local root="${1:-$PWD}" dirty="${2:-}" line="${3:-${MB_LINE_ID-agent}}" ledger="${4:-}" extraLedgers=()
+      [ -n "$dirty" ] || dirty=0
+      [ -n "$ledger" ] && { extraLedgers=("${@:5}"); ledger="${4}"; }
+      local g d cn
+      g="$(mb_git_short "$root")"
+      if [ -z "${2:-}" ]; then   # 没人显式给 dirty 就现读工作区（读不到 ⇒ 当脏处理并说破）
+        d="$(mb_git_dirty_count "$root")" || d=""
+        [ -n "$d" ] && { [ "$d" = "0" ] && dirty=0 || dirty=1; } || { dirty=1; echo "! 读不到 git 工作区状态 ⇒ 按脏处理（V4 的保守侧）" >&2; }
+      fi
+      cn="$(mb_identity_of "$g" "$dirty" "$line")" || return 1
+      echo "git=$g"
+      echo "dirty=$dirty"
+      echo "lineId=$line"
+      echo "versionName=$cn"
+      echo "身份来源规则：versionName=<git 短哈希>$([ "$dirty" = 1 ] && echo '[-dirty]')·<lineId>；**身份里没有时钟**"
+      if [ -n "$ledger" ]; then
+        local base reuse src code
+        base="$(mb_ledger_max_code "$ledger" ${extraLedgers[@]+"${extraLedgers[@]}"})"
+        reuse="$(mb_ledger_code_of_identity "$cn" "$ledger" ${extraLedgers[@]+"${extraLedgers[@]}"})" || reuse=""
+        if [ -n "$reuse" ]; then src="reuse（台账已有这个身份 ⇒ 复用它的号，不 mint）"; code="$reuse"
+        else src="mint（台账里没有 ⇒ 历史最大值 + 1）"; code=$(( base + 1 )); fi
+        echo "ledger=$ledger"
+        echo "versionCode=$code"
+        echo "号的来源=$src（台账历史最大号=$base，上界 $MB_VERSION_CODE_MAX）"
+      else
+        echo "（没给 ledger ⇒ 只报身份，不预报 versionCode：号是台账的函数，不看台账就是猜）"
+      fi
+      ;;
+    fingerprint)   # 构建输入指纹（同一份内容重复跑必须逐字相等；改一个 Dart 字节必须变）
+      mb_build_input_fingerprint_hex
+      ;;
+    peruser)       # 只读取证解析：<dumpsys 文件|-> <前台用户号> —— node 的 --self-test 也调这一条，判词只此一处
+      mb_peruser_parse "${1:?用法: mb_apk_identity.sh peruser <dumpsys文件|-> <用户号>}" "${2:?要带用户号}"
+      ;;
+    peruser-judge) # 判定 + 打印处置命令（**绝不执行**）：<file|-> <uid> <adb目标> <包名> [机器标签]
+      mb_peruser_judge "${1:?}" "${2:?}" "${3:?}" "${4:?}" "${5:-device}"
+      ;;
+    install-allowed)  # V4 脏包闸门（给自测/别人自查用）：<versionName> [dirty 条数]
+      mb_assert_install_allowed "${1:?}" "${2:-0}"
       ;;
     classify|verify)
       local apk="${1:?用法: mb_apk_identity.sh <classify|verify> <apk> [期望包名] [ledger] [额外ledger…]}"; shift || true
@@ -619,7 +1056,8 @@ mb_cli() {
       ;;
     ""|-h|--help|help)
       sed -n '1,46p' "${BASH_SOURCE[0]}"
-      echo "命令：aapt-path | paths [提示行] | identity [repo] | classify <apk> [期望包名] [ledger] [额外ledger…] | verify <apk> [期望包名] [ledger] [额外ledger…]"
+      echo "命令：aapt-path | paths [提示行] | identity [repo] [dirty] [lineId] [ledger] [额外ledger…] | fingerprint | peruser <dumpsys文件|-> <uid> | peruser-judge <file|-> <uid> <adb目标> <包名> [机器] | install-allowed <versionName> [dirty条数] | classify <apk> [期望包名] [ledger] [额外ledger…] | verify <apk> [期望包名] [ledger] [额外ledger…]"
+      echo "（identity/fingerprint/peruser 都是只读：**身份与号都不是时钟的函数**，同一份内容重复跑输出必须逐字一样）"
       echo "（paths 一次打全 scratch 与权威两条路径 —— 抓错那颗就是今天装错包的形状）"
       ;;
     *) echo "✗ 未知命令：$cmd（--help 看用法）" >&2; return 2 ;;

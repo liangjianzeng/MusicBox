@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 应用版本（与 pubspec.yaml version 保持一致；后台版本策略据此判断升级）
 const String kAppVersion = '0.1.0';
 
+
 /// 应用配置：服务器地址可在“我的”页修改并持久化
 class AppConfig {
   AppConfig({required this.baseUrl});

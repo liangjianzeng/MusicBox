@@ -13,9 +13,14 @@
 #   当时 versionName 恒为 `d9a49d8-202611301416`、versionCode 恒为 pubspec 的 `0.1.0+1`，
 #   同版本 `-r` 被 PackageManager 静默跳过（lastUpdateTime 一直停在 14:18:55，adb 照样吐 Success）。
 #   下一个 agent 为了破局 `adb uninstall` + `pm clear` 了自己的包 → 全新安装连对话框都不出，设备上从此没 app。
-#   ⇒ 现在：身份由**预留的 epoch 分钟**派生（versionCode = 那个分钟数，versionName = <git>-<该分钟的 yyyyMMddHHmm>），
-#     ledger 保证每个 M 只用一次 ⇒ versionCode 严格递增、versionName 每轮必不同（同分钟连编/NTP 回拨/HEAD 不动都顶得住）；
-#     「adb 回 Success」不再算装成功 —— 装前装后都要回读 `dumpsys package` 的 versionName + lastUpdateTime 双确认。
+#   ⇒ 当时修法是"预留一个 epoch 分钟"（versionCode=那个分钟数，versionName=<git>-<该分钟的 yyyyMMddHHmm>）。
+#     它治住了"同版本被跳过"，却把版本变成了**构建的副产品**：号与串都从墙上时钟派生 ⇒ 重跑一次构建就"新出一版"。
+#     2026-12-02 实测：同一个 commit `8098209` 一天内被连出三个版本号（29936423→29936547→29936679），
+#     versionName 跟着 …-202612021427 / -202612021639 变 —— 机器上、台账里、屏幕上三处从此对不上账。
+#   ⇒ 现在（V1）：身份 = **内容的函数**，versionName=`<git7>[-dirty]·<lineId>`、versionCode 从**台账**派生
+#     （同一 (commit,dirty,line) 复用台账里的号，新的才「历史最大 + 1」），**身份里没有时钟**；
+#     输入未变（构建输入指纹逐字相等）⇒ 不重编、不 mint，日志明说「无需重编：输入未变，复用 <身份>」。
+#     「adb 回 Success」不算装成功 —— 装前装后回读**五件套**（身份/号/lastUpdateTime/设备侧字节逐字/前台用户可用性）。
 # 洞 2（本脚本第 47 行的 `rm -f "$APK"` 删掉了别人的产物）：
 #   `build/app/outputs/flutter-apk/app-debug.apk` 是**两条线共用**的路径，15:02 有人在那儿放了颗
 #   sha=2174da99… 的包，被我们按设计 `rm -f` 掉了 —— 对方只能重建才能拿回来。这是我们这条线给别人造成的损失。
@@ -56,7 +61,8 @@
 #   bash scripts/agent_build.sh --paths                            # 只打印两条路径（scratch / 权威），给下一个 agent 对表
 #   bash scripts/agent_build.sh --sweep                            # 只做归属判定 + 把现场产物移进 quarantine（不构建）
 #   bash scripts/agent_build.sh --verify                           # 不构建，按 sidecar/aapt/ledger 三方核验**权威**产物
-#   bash scripts/agent_build.sh --install <adb目标>                # 构建后装到该设备，装前装后回读 dumpsys 双确认
+#   bash scripts/agent_build.sh --install <adb目标>                # 构建后装到该设备；装前**取证先于动作**，装后回读五件套（含前台用户可用性）
+#   bash scripts/agent_build.sh --force-revision "<为什么>"        # 同一身份确实要再出一版：抬一号 + 原因进台账（默认永不 mint 新号）
 #   bash scripts/agent_build.sh --reinstall-guide                  # 只打印「-r 被跳过时怎么安全重装」
 #
 # 环境变量：
@@ -68,6 +74,10 @@
 #   MB_ALLOW_NO_AAPT=1                        明知没 aapt 还要出包（sidecar 会标 unattested，装包侧应当拒装）
 #   MB_ALLOW_NO_CAPABILITY=1                  明知算不出/不要能力清单还要出包（sidecar 不带 capability，--check 与装包侧会按陌生产物处置）
 #   MB_NO_CAPABILITY_VERIFY=1                 跳过能力清单机检（只留给排障；闸门脚本 verify.sh 不吃这个口子）
+#   MB_ALLOW_DIRTY=1                          V4 逃生口：工作区脏（或身份带 -dirty）时仍要装 —— 用了就必须在汇报里申报
+#   MB_ALLOW_FRESH_INSTALL=1                  设备上查不到本包时仍要全新安装（先跟设备主人打招呼）
+#   MB_DEVICE_TAG=k90                         取证目录里的机器标签（tmp/evidence/<标签>-<身份>/dumpsys-peruser.txt）
+#   MB_NO_LAUNCH=1                            装后不由本脚本起 Activity（那"notLaunched"这一项就会按红处理）
 #   MB_SCRATCH_DIR_OVERRIDE=/tmp/xxx          只给自测用：把 scratch 现场挪走（**不许**用它绕开归属判定）
 set -euo pipefail
 
@@ -105,7 +115,7 @@ LOCK_SCRATCH="$(mb_scratch_lock)"
 LOCK_LINE="$(mb_line_lock)"
 
 # ── 参数 ─────────────────────────────────────────────────────────────────────
-MODE="build"; INSTALL_TARGET=""; CHECK_APK=""; CHECK_GIVEN=0; FLUTTER_ARGS=(); POSITIONAL=()
+MODE="build"; INSTALL_TARGET=""; CHECK_APK=""; CHECK_GIVEN=0; FLUTTER_ARGS=(); POSITIONAL=(); FORCE_REVISION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--dry-run) MODE="check"; shift ;;
@@ -115,6 +125,7 @@ while [ $# -gt 0 ]; do
     --reinstall-guide) MODE="guide"; shift ;;
     --install)         INSTALL_TARGET="${2:-}"; [ -n "$INSTALL_TARGET" ] || { echo "✗ --install 要带 adb 目标（IP:5555 或序列号，型号名不能当 -s 参数）" >&2; exit 2; }; shift 2 ;;
     --apk)             CHECK_APK="${2:-}"; [ -n "$CHECK_APK" ] || { echo "✗ --apk 要带路径" >&2; exit 2; }; CHECK_GIVEN=1; shift 2 ;;
+    --force-revision)  FORCE_REVISION="${2:-}"; [ -n "$FORCE_REVISION" ] || { echo "✗ --force-revision 必须带**原因**（同一身份为什么要再出一版；原因会写进台账，事后查得到是谁抬的号）" >&2; exit 2; }; shift 2 ;;
     --line-id)         LINE_ID="$(mb_valid_line_id "${2:-}")" || { echo "✗ --line-id 非法（${2:-}）" >&2; exit 2; }; export MB_LINE_ID="$LINE_ID"
                        APK="$(mb_line_apk)"; SIDECAR="$(mb_sidecar_path "$APK")"; QUARANTINE="$(mb_scratch_quarantine)"
                        LINE_QUARANTINE="$(mb_line_quarantine)"; LEDGER="$(mb_line_ledger)"; LOCK_LINE="$(mb_line_lock)"
@@ -150,8 +161,9 @@ reinstall_guide() {
   0) 先证明到底装没装进去 —— **adb 的 Success 不算数**（同版本 -r 会被静默跳过却照样回 Success）：
        adb -s <目标> shell dumpsys package @PKG@ | grep -E 'versionName=|lastUpdateTime=|versionCode='
      两样都要看：versionName 是不是你要的那一轮，lastUpdateTime 有没有比装之前**变大**。
-  1) 首选：换身份重编再 -r。本脚本每轮的 versionName/versionCode 都不同（预留的 epoch 分钟，ledger 保证不重号），
-     所以正常流程根本撞不到"同版本被跳过"。跑：bash scripts/agent_build.sh
+  1) 首选：换身份重编再 -r。**同一份内容重跑本脚本不会换号**（V1：号从台账派生，输入未变就复用），
+     所以要出"另一版"必须显式 `--force-revision "<为什么>"`（抬一号并把原因写进台账，事后可查是谁抬的）。
+     真换了代码就直接 `bash scripts/agent_build.sh` —— 身份自然不同，正常流程撞不到"同版本被跳过"。
   2) 只有在设备上躺着一颗**来路不明**的包（包名对但 sidecar 对不上 / sha 对不上，本脚本会打印判定）时才考虑先卸后装。
      ⚠️ uninstall 会连带删掉该包的全部本地数据：shared_preferences 里的 identity_device_key（这台机的游客身份）、
         服务器地址、登录态、草稿，一并没了。pm clear 同样清数据。**动手前必须先告知设备的主人/老板并取得同意**，
@@ -175,6 +187,10 @@ if [ "$MODE" = paths ]; then mb_print_paths "· 本条线两条产物路径（**
 SUFFIX="${MB_APP_ID_SUFFIX-.agent}"
 export MB_APP_ID_SUFFIX="$SUFFIX"
 EXPECTED_PACKAGE="com.musicbox.musicbox${SUFFIX}"
+# 包名是编译期注入（--dart-define=MB_APP_ID），所以它**是**构建输入的一部分：三条路径（build / --check /
+# --verify --install）必须在**同一个上下文**里算构建输入指纹，否则同一个 commit 在不同模式下量出两个数，
+# "输入未变"这件事就成了看运气的判词（2026-12-02 实测踩过：--check 打出 b417f8e5…、构建侧是 2b9ec75d…）。
+export MB_APP_ID="$EXPECTED_PACKAGE"
 
 log "· 入口 $SCRIPT_VERSION ｜ 模式=$MODE ｜ 线=$LINE_ID ｜ 包名=$EXPECTED_PACKAGE"
 log "  权威产物（**只认这颗**，校验/安装/自证都以它为准）：$APK"
@@ -271,20 +287,40 @@ run_check() {
   else
     log "· scratch 现场：$SCRATCH_APK 没有文件（正常 —— 我们编完就 mv 走了）"
   fi
-  local git now_min
-  git="$(mb_git_short "$ROOT")"; now_min="$(mb_epoch_minute_now)"
-  log "· 身份规则：versionCode = epoch 分钟（现在 $now_min，上界 ${MB_VERSION_CODE_MAX}≈公元 6053 年）"
-  log "            versionName = <git 短哈希|unknown>-<该分钟的 yyyyMMddHHmm@${MB_TZ}>"
-  log "            两者同源于同一个预留分钟 M；ledger 保证 M 只用一次 ⇒ versionCode 严格递增、versionName 每轮必不同"
-  log "· 下一轮将要预留的身份：${git}-$(mb_stamp_of_minute "$now_min")  (versionCode=$now_min, git=$git)"
+  local git dirty_flag fp next_vn next_vc next_src
+  git="$(mb_git_short "$ROOT")"
+  dirty_flag=0; GIT_DIRTY_VIEW="$(mb_git_dirty_count "$ROOT")" || GIT_DIRTY_VIEW=""
+  [ -n "$GIT_DIRTY_VIEW" ] && [ "$GIT_DIRTY_VIEW" != "0" ] && dirty_flag=1
+  export MB_PROJECT_ROOT="$ROOT" MB_FLUTTER_ARGS_FOR_FINGERPRINT="${FLUTTER_ARGS[*]:-}"
+  log "· 身份规则（V1，2026-12-02 起）：versionName = <git 短哈希>[-dirty]·<lineId>  ← **身份里没有时钟**"
+  log "            versionCode = 台账派生的确定性整数：同一 (commit, dirty, lineId) 复用台账里的号；新的才「历史最大 + 1」"
+  log "            时间只进 sidecar/ledger 的审计字段（builtAt/mintedAt/登记时间），永不进身份、永不进号的算法"
+  if fp="$(mb_build_input_fingerprint_hex 2>/dev/null)"; then
+    next_vn="$(mb_identity_of "$git" "$dirty_flag" "$LINE_ID" 2>/dev/null)" || next_vn="?"
+    next_src="$(mb_ledger_code_of_identity "$next_vn" "$LEDGER" "$SHARED_LEDGER" 2>/dev/null)" && next_vc="$next_src（复用）" || {
+      next_vc="$(( $(mb_ledger_max_code "$LEDGER" "$SHARED_LEDGER") + 1 ))（新发）"; }
+    log "· 下一轮将要用的身份：$next_vn  (versionCode=$next_vc, git=$git, dirty=$dirty_flag)"
+    log "· 构建输入指纹（本轮现算）：$fp"
+    if [ -f "$APK" ]; then
+      have_fp="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" buildInputFingerprint || true)"
+      have_vn="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName || true)"
+      if [ -n "$have_fp" ] && [ "$have_fp" = "$fp" ] && [ "$have_vn" = "$next_vn" ]; then
+        log "  ⇒ 权威产物（$have_vn）的输入指纹与本轮逐字相等 ⇒ 下一轮构建会走「无需重编：输入未变，复用 $next_vn」"
+      else
+        log "  ⇒ 与权威产物（${have_vn:-无}，指纹 ${have_fp:-没有这一项}）不同 ⇒ 下一轮会重编（身份或内容变了）"
+      fi
+    fi
+  else
+    log "! 构建输入指纹算不出来（node/能力清单脚本不可用）⇒「输入未变」这件事**没法判**，下一轮只能重编（这是「没查」，不是「查过是绿的」）"
+  fi
   if [ -f "$LEDGER" ]; then
-    log "· ledger（本条线）：$LEDGER（用过的最大 M=$(mb_ledger_last_minute "$LEDGER")，共 $(grep -cv '^#' "$LEDGER" 2>/dev/null || echo 0) 行）"
+    log "· ledger（本条线）：$LEDGER（历史最大号=$(mb_ledger_max_code "$LEDGER")，共 $(grep -cv '^#' "$LEDGER" 2>/dev/null || echo 0) 行）"
     mb_ledger_audit "$LEDGER" || rc=1
   else
     log "· ledger（本条线）：还没有（$LEDGER 不存在）—— 首次构建后生成"
   fi
   if [ -f "$SHARED_LEDGER" ]; then
-    log "· ledger（共用 scratch 上的历史账本，**只读**）：$SHARED_LEDGER 最大 M=$(mb_ledger_last_minute "$SHARED_LEDGER") —— 预留时与本轮账本一起托住下限，换目录不会让 versionCode 倒退"
+    log "· ledger（共用 scratch 上的历史账本，**只读**）：$SHARED_LEDGER 历史最大号=$(mb_ledger_max_code "$SHARED_LEDGER") —— 派生号时与本轮账本一起托住下限，换目录不会让 versionCode 倒退"
   fi
   local q
   for q in "$QUARANTINE" "$LINE_QUARANTINE"; do
@@ -316,13 +352,34 @@ run_check() {
     [ "${MB_OWN_VERSION_NAME:-}" = "$sv" ] || { log "✗ sidecar.versionName($sv) != aapt(${MB_OWN_VERSION_NAME:-})"; rc=1; }
     [ "${MB_OWN_PACKAGE:-}" = "$sp" ] || { log "✗ sidecar.package($sp) != aapt(${MB_OWN_PACKAGE:-})"; rc=1; }
     [ "${MB_OWN_VERSION_CODE:-}" = "$scode" ] || { log "✗ sidecar.versionCode($scode) != aapt(${MB_OWN_VERSION_CODE:-})"; rc=1; }
-    # 恒等式：versionCode*60 == epoch(versionName 的 12 位戳) —— 身份串与号同源，编不出第二个值
+    # ── 身份不变量（V1：身份是**内容的函数**，两种形状分开验，不许混着放行）───────────
+    # ① legacy 产物（`<git>-<12 位分钟戳>`，2026-12-02 之前那批）：继续验老恒等式 versionCode*60==epoch(戳)。
+    #    那批产物的号与串本就同源于一个预留分钟，验不过就是红 —— 换算法不许把旧产物的验货标准一起放松。
+    # ② 新产物（`<git7>[-dirty]·<lineId>`）：**身份里不许出现时间戳**，且 versionCode 必须等于**台账里为该身份
+    #    登记的那一个号**（号从台账来、不从墙钟来）。这条就是「一个 commit 只该有一个号」的机检面 ——
+    #    今天 `8098209` 被连出 29936423→29936547→29936679 三个号，就是没有这一条。
     if [ -n "${MB_OWN_VERSION_NAME:-}" ] && [ "$MB_OWN_VERSION_NAME" != "unknown-unknown" ]; then
-      local stamp; stamp="${MB_OWN_VERSION_NAME#*-}"
-      local m2; if m2="$(mb_minute_of_stamp "$stamp")"; then
-        [ "$m2" = "${scode:-}" ] || { log "✗ 恒等式不成立：versionCode=$scode 但 versionName 戳解出 $m2"; rc=1; }
-        [ "$m2" = "${em:-}" ] || { log "✗ 恒等式不成立：sidecar.epochMinute=$em 与 versionName 戳 $m2 不符"; rc=1; }
-      else log "✗ versionName 的 12 位戳解不出时刻：$stamp"; rc=1; fi
+      local stamp m2 ledger_code
+      if mb_is_legacy_identity "$MB_OWN_VERSION_NAME"; then
+        stamp="${MB_OWN_VERSION_NAME#*-}"
+        if m2="$(mb_minute_of_stamp "$stamp")"; then
+          [ "$m2" = "${scode:-}" ] || { log "✗ 恒等式不成立（legacy）：versionCode=$scode 但 versionName 戳解出 $m2"; rc=1; }
+          [ "$m2" = "${em:-}" ] || { log "✗ 恒等式不成立（legacy）：sidecar.epochMinute=$em 与 versionName 戳 $m2 不符"; rc=1; }
+        else log "✗ legacy 产物的 12 位戳解不出时刻：$stamp"; rc=1; fi
+      elif printf '%s' "$MB_OWN_VERSION_NAME" | grep -qE "$MB_ID_RE_CANON"; then
+        if printf '%s' "$MB_OWN_VERSION_NAME" | grep -qE '[0-9]{8,}'; then
+          log "✗ 身份里带 ≥8 位连续数字（时间戳混进身份了，V1 禁止）：$MB_OWN_VERSION_NAME"; rc=1
+        fi
+        ledger_code="$(mb_ledger_code_of_identity "$MB_OWN_VERSION_NAME" "$LEDGER" "$SHARED_LEDGER" 2>/dev/null || true)"
+        [ -n "$ledger_code" ] || { log "✗ 台账里没有身份「$MB_OWN_VERSION_NAME」的登记 —— 没登记的号不许上岗（$LEDGER）"; rc=1; }
+        [ "${scode:-}" = "$ledger_code" ] || { log "✗ sidecar.versionCode=$scode 而台账为这个身份登记的号是 ${ledger_code:-无} —— 号与串不同源，一定有人在别处另算了身份"; rc=1; }
+        local ssrc sfp
+        ssrc="$(mb_sidecar_get "$sc" identitySource || true)"; sfp="$(mb_sidecar_get "$sc" buildInputFingerprint || true)"
+        case "$ssrc" in reuse|mint|forced) : ;; *) log "✗ sidecar 缺 identitySource（reuse|mint|forced）—— 说不出「这个号从台账哪里来」的产物不予采信"; rc=1 ;; esac
+        printf '%s' "${sfp:-}" | grep -qE '^[0-9a-f]{64}$' || { log "✗ sidecar 缺 buildInputFingerprint（64 位十六进制）—— 没有它就没有「输入未变 ⇒ 复用」这件事"; rc=1; }
+      else
+        log "✗ versionName=$MB_OWN_VERSION_NAME 既不合新身份形状也不合 legacy 形状 —— 不是本入口派生的身份"; rc=1
+      fi
     fi
     local ssha; ssha="$(mb_sidecar_get "$sc" sha256 || true)"
     [ "${MB_OWN_SHA:-}" = "$ssha" ] || { log "✗ sidecar.sha256($ssha) != 实测(${MB_OWN_SHA:-}) —— **内容被换过**，这颗不许装"; rc=1; }
@@ -427,17 +484,45 @@ sweep_outputs() {  # <tag>
 # 设备侧回读：adb 的 Success 不算装成功
 # ─────────────────────────────────────────────────────────────────────────────
 ADB_BIN="${MB_ADB:-adb}"
+MACHINE_TAG="${MB_DEVICE_TAG:-$(printf '%s' "${INSTALL_TARGET:-device}" | tr -c 'A-Za-z0-9._-' '-')}"
 device_dumpsys() { "$ADB_BIN" -s "$1" shell dumpsys package "$EXPECTED_PACKAGE" 2>&1; }
+# ⚠ 历史真相（新契约条里钉着，别改口）：老回读只有这一条 grep，且**只喂**
+#   `versionName=|versionCode=|lastUpdateTime=` —— `User 0:` / `User 10:` 从未进过 pattern、也从未进过任何变量，
+#   所以"三项全绿而前台用户 installed=false"时它**必然**回绿。下面那条 device_grep_peruser 就是补的这个洞。
 device_grep() { printf '%s\n' "$1" | grep -E "$2" | head -5; }
+# 补上的那条：per-user 行以前**看不见**，现在单独捞出来原样打印 + 交给唯一那份解析（mb_peruser_*）
+device_grep_peruser() { printf '%s\n' "$1" | grep -E '^[[:space:]]*User [0-9]+:' | head -20; }
+# 设备侧起我们自己的 Activity（V3 的"真跑得起来"要的就是这个；只碰本条线这颗包，永不碰别人的）
+device_launch() {  # <target> → 0=起动了
+  local target="$1" out
+  out="$("$ADB_BIN" -s "$target" shell monkey -p "$EXPECTED_PACKAGE" -c android.intent.category.LAUNCHER 1 2>&1 | tr -d '\r' | tail -3)"
+  printf '%s\n' "$out" | sed 's/^/    /'
+  printf '%s\n' "$out" | grep -qiE 'Events injected: 1|Success'
+}
+device_focus() { "$ADB_BIN" -s "$1" shell "dumpsys window | grep -m1 mCurrentFocus" 2>&1 | tr -d '\r'; }
 
 verify_install() {  # <target> <期望versionName> <期望versionCode>
   local target="$1" want_vn="$2" want_vc="$3"
   command -v "$ADB_BIN" >/dev/null 2>&1 || die "找不到 adb（$ADB_BIN；MB_ADB=/path/to/adb 可指定）" 2
   local state; state="$("$ADB_BIN" -s "$target" get-state 2>&1 | tr -d '\r')" || true
   [ "$state" = "device" ] || die "设备 $target 不在可装状态（get-state=$state）。先亮屏解锁/确认 adb 目标（网络机是 IP:5555，USB 是序列号，型号名不能当 -s 参数）" 1
+
+  # ── 取证先于动作（V3 的死规矩）：装之前就把设备侧原始回读**原样重定向**落盘 ──────────
+  # 这份实物同时是"那条判词允许存在"的前提与 `--self-test` per-user 档的喂食源。
+  # 没有它 ⇒ 那条判词与那两档都不许存在，汇报里必须明写「per-user 判档：未做（缺 dumpsys-peruser.txt 实物）」。
+  local EV_DIR EV_PRE EV_POST
+  EV_DIR="$(mb_evidence_dir "$MACHINE_TAG" "$want_vn")"
+  EV_PRE="$EV_DIR/dumpsys-peruser.txt"
+  EV_POST="$EV_DIR/dumpsys-peruser.postinstall.txt"
+  mb_foreground_users "$ADB_BIN" "$target" || die "前台用户两路回读不一致或读不出 —— 不许猜一个用户号往下装" 1
+  local FU="${MB_FU_PRIMARY:?}"
+  mb_evidence_capture "$EV_PRE" "$ADB_BIN" "$target" "$EXPECTED_PACKAGE" "pre-install（装之前现场）" \
+    || die "取证没落盘（$EV_PRE）⇒ 按 V3 的实物禁令，这一轮**不许装**（判词的存在以实物为前提）" 1
+
   log "· 装前设备上现在是什么（dumpsys 原文，grep versionName/versionCode/lastUpdateTime）："
   local before; before="$(device_dumpsys "$target" || true)"
   local blines; blines="$(device_grep "$before" 'versionName=|versionCode=|lastUpdateTime=')"
+  local bperuser; bperuser="$(device_grep_peruser "$before")"
   if [ -z "$blines" ]; then
     printf '    （dumpsys package %s 里没有 versionName —— 这台没装过本包）\n' "$EXPECTED_PACKAGE" >&2
     if [ "${MB_ALLOW_FRESH_INSTALL:-0}" = "1" ]; then
@@ -447,11 +532,17 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
       printf '✗ 设备上查不到 %s 的安装记录 —— 判**不可装**并退出非零。\n' "$EXPECTED_PACKAGE" >&2
       printf '  查不到就没法做"装前 vs 装后"对账，而全新安装在这台 MIUI 上是把 app 弄没的那条路（今天下午就这么丢过一台）。\n' >&2
       printf '  要确实装全新机：显式加 MB_ALLOW_FRESH_INSTALL=1，并且先跟设备的主人打招呼。\n' >&2
+      printf '  （另一种可能更常见：包**还在**、只是前台用户 installed=false —— 那是 per-user 的事，看上面那份取证与下面的 V3 判定，别去 uninstall。）\n' >&2
       return 1
     fi
   else
     printf '%s\n' "$blines" | sed 's/^/    /'
   fi
+  # 装前就把 per-user 那一坨原样打出来（以前这里**什么都不打**，所以前台用户没装也看不见）
+  log "· 装前 per-user 原文（以前回读根本不看这一坨 —— 现在原样打，交给唯一那份解析）："
+  if [ -n "$bperuser" ]; then printf '%s\n' "$bperuser" | sed 's/^/    /'
+  else printf '    （dumpsys 里没有任何 `User N:` 块 —— 这台确实一颗都没装过）\n'; fi
+
   local cur_vn cur_vc cur_lu
   cur_vn="$(printf '%s\n' "$blines" | sed -n 's/.*versionName=\([^ ]*\).*/\1/p' | head -1)"
   cur_vc="$(printf '%s\n' "$blines" | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1)"
@@ -459,6 +550,8 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
   if [ "$cur_vn" = "$want_vn" ]; then
     printf '✗ 设备上已经装着本轮的 versionName=%s —— 这一轮没有新东西可装；同版本 -r 会被 PackageManager 静默跳过而 adb 照样回 Success（就是今天中午那个坑）。\n' "$cur_vn" >&2
     printf '  重新构建拿一个新身份再装（本脚本每轮身份都不同）。\n' >&2
+    printf '  例外：如果设备上那颗**身份对但前台用户没装上**（V3 判红那种），正解是处置 per-user，不是重编 ——\n' >&2
+    printf '        %s\n' "adb -s $target shell pm install-existing --user $FU $EXPECTED_PACKAGE" >&2
     reinstall_guide >&2
     return 1
   fi
@@ -470,9 +563,10 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
   log "· 安装：$ADB_BIN -s $target install -r '$APK'"
   local out; out="$("$ADB_BIN" -s "$target" install -r "$APK" 2>&1)"; local rc=$?
   printf '%s\n' "$out" | sed 's/^/    /'
-  # ── adb 回 Success **不算装成功**：一律以设备侧回读为准 ──
-  log "· 装后回读（versionName 逐字相等 + versionCode 相等 + lastUpdateTime 必须比装前变大）："
+  # ── adb 回 Success **不算装成功**：一律以设备侧回读为准（下面是**五件套**，不是三件套）──
+  log "· 装后回读五件套：① versionName 逐字 ② versionCode ③ lastUpdateTime 变大 ④ pm path→pull→sha256/cmp 逐字 ⑤ 前台用户可用性（V3）"
   local after; after="$(device_dumpsys "$target" || true)"
+  mb_evidence_capture "$EV_POST" "$ADB_BIN" "$target" "$EXPECTED_PACKAGE" "post-install（装完之后）" || true
   local alines; alines="$(device_grep "$after" 'versionName=|versionCode=|lastUpdateTime=')"
   printf '%s\n' "${alines:-    （回读为空 —— 包没落地）}" | sed 's/^/    /'
   local new_vn new_vc new_lu
@@ -480,21 +574,82 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
   new_vc="$(printf '%s\n' "$alines" | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1)"
   new_lu="$(printf '%s\n' "$alines" | grep -m1 'lastUpdateTime=' | tr -d '[:space:]')"
   local fail=0
+  # ① / ② 身份与号：本轮身份的**设备侧真值**，不是 sidecar 说什么
   [ "$new_vn" = "$want_vn" ] || { printf '✗ 装后 versionName=%s，本轮要的是 %s —— adb 回的是 Success，但设备上不是这颗包\n' "${new_vn:-空}" "$want_vn" >&2; fail=1; }
   [ "$new_vc" = "$want_vc" ] || { printf '✗ 装后 versionCode=%s，本轮要的是 %s\n' "${new_vc:-空}" "$want_vc" >&2; fail=1; }
+  # ③ lastUpdateTime：同版本被跳过的形状
   if [ "$new_vn" = "$want_vn" ] && [ "$new_lu" = "$cur_lu" ] && [ -n "$cur_lu" ]; then
     printf '✗ versionName 对上了但 lastUpdateTime 纹丝不动（%s）—— PackageManager 把这次 -r 跳过了，等于没装\n' "$cur_lu" >&2; fail=1
   fi
-  [ -z "${out+x}" ] || printf '%s\n' "$out" | grep -qiE '^(Success|Performing Streamed Install$)' || true
+  # ④ pm path → pull → sha256sum / cmp：设备上那**几十字节**就是我刚验过的那一颗
+  local pmpath="" codepath="" pullfile="" cmpverdict="未做"
+  pmpath="$("$ADB_BIN" -s "$target" shell pm path "$EXPECTED_PACKAGE" 2>&1 | tr -d '\r' | sed -n 's/^package://p' | head -1)"
+  if [ -z "$pmpath" ]; then
+    # 这是 V3 的形状之一：前台用户没有代码路径，但包体在盘上（dumpsys 的 codePath 还在）
+    codepath="$(printf '%s\n' "$after" | sed -n 's/^[[:space:]]*codePath=//p' | head -1 | tr -d '\r')"
+    printf '! 第④件：pm path 回**空** —— 前台用户 User %s 没有这份代码路径（V3 的形状）；退而用 dumpsys 的 codePath 取证：%s\n' "$FU" "${codepath:-（连 codePath 都没有）}" >&2
+    pmpath="$codepath"
+  fi
+  if [ -n "$pmpath" ]; then
+    local tmpdir; tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/mb-pull-XXXXXX")"
+    pullfile="$tmpdir/$(basename "$pmpath")"
+    if "$ADB_BIN" -s "$target" pull "$pmpath" "$pullfile" >/dev/null 2>&1 && [ -s "$pullfile" ]; then
+      local want_sha got_sha
+      want_sha="$(mb_sha256 "$APK")"; got_sha="$(mb_sha256 "$pullfile")"
+      printf '    设备侧路径 : %s\n' "$pmpath"
+      printf '    pull 落地  : %s（%s 字节）\n' "$pullfile" "$(stat -c %s "$pullfile" 2>/dev/null || echo '?')"
+      printf '    sha256 期望: %s\n' "${want_sha:-读不出}"
+      printf '    sha256 实测: %s\n' "${got_sha:-读不出}"
+      if [ -n "$want_sha" ] && [ "$want_sha" = "$got_sha" ] && cmp -s "$APK" "$pullfile"; then
+        cmpverdict="逐字相等（sha256 同值 + cmp 无差异）"
+        log "    ✓ 第④件过了：设备上那颗与权威产物**逐字相等**（pull 回来的字节 == 我验过的字节）"
+      else
+        cmp -l "$APK" "$pullfile" 2>/dev/null | head -5 | sed 's/^/      cmp 差异: /' >&2
+        printf '✗ 第④件不过：设备上那颗与权威产物不是同一份字节（sha %s vs %s）—— 装上去的不是我刚验的那颗\n' "${want_sha:0:12}…" "${got_sha:0:12}…" >&2
+        fail=1
+      fi
+    else
+      printf '✗ 第④件不过：adb pull 拉不回设备侧那份 apk（%s）—— 拿不到字节就没法逐字对，判红不判绿\n' "$pmpath" >&2
+      fail=1
+    fi
+  else
+    printf '✗ 第④件不过：pm path 与 codePath 都给不出路径 —— 设备侧根本没有这份 apk，判红\n' >&2
+    fail=1
+  fi
+  # ⑤ 前台用户可用性（V3 的合取项）。**装成功 = (身份==本轮) ∧ (前台 user installed=true ∧ notLaunched=false)**
+  local peruser_ok=0
+  if [ -f "$EV_POST" ]; then
+    mb_peruser_judge "$EV_POST" "$FU" "$target" "$EXPECTED_PACKAGE" "$MACHINE_TAG" && peruser_ok=1
+  else
+    printf '✗ V3 判红：装后实物没落盘（%s）—— 没有实物的判定一律算"没查"，按红处置，不许静默绿\n' "$EV_POST" >&2
+  fi
+  # notLaunched=true 是"从没在这个用户起跑过"：这一轮我们自己起一次（只碰本条线这颗），再回读一次
+  if [ "$peruser_ok" = 0 ] && [ "${MB_PERUSER_INSTALLED:-}" = "true" ] && [ "${MB_PERUSER_NOT_LAUNCHED:-}" = "true" ] \
+     && [ "${MB_NO_LAUNCH:-0}" != "1" ]; then
+    log "· 前台用户已 installed=true 但 notLaunched=true —— 本脚本自己起一次 Activity（只碰 $EXPECTED_PACKAGE，不碰别人的包），再回读一次"
+    if device_launch "$target"; then
+      sleep 3
+      log "  · 焦点回读：$(device_focus "$target")"
+      after="$(device_dumpsys "$target" || true)"
+      mb_evidence_capture "$EV_POST" "$ADB_BIN" "$target" "$EXPECTED_PACKAGE" "post-launch（起过一次之后）" || true
+      if mb_peruser_judge "$EV_POST" "$FU" "$target" "$EXPECTED_PACKAGE" "$MACHINE_TAG"; then peruser_ok=1; fi
+    else
+      printf '! 起 Activity 没成功（monkey 没回 Events injected: 1）—— "真跑得起来"这一项就是没过，不给自己找台阶\n' >&2
+    fi
+  fi
+  [ "$peruser_ok" = 1 ] || { printf '✗ 第⑤件（前台用户可用性）不过 ⇒ 整轮判红：合取式里少一项就不是"装成功"\n' >&2; fail=1; }
+  # 屏上对账的提示（屏上那格念的必须与这里逐字相等 —— 那是 V2 的产物自证，取证归设备那条线）
+  log "· 屏上对账：「我的」页最底部那一格应逐字念 $want_vn $EXPECTED_PACKAGE（长按可复制）。**没拍到的话不许写"屏幕上对"。**"
   if [ "$fail" = 0 ]; then
-    log "✓ 装成功（设备侧回读双确认）：$new_vn / versionCode=$new_vc / ${new_lu:-lastUpdateTime 未知}"
+    log "✓ 装成功（合取式全绿）：身份 $new_vn / versionCode=$new_vc / ${new_lu:-lastUpdateTime 未知} / 设备侧字节$cmpverdict / 前台 User $FU installed=true ∧ notLaunched=false"
+    log "  取证两帧：$EV_PRE ／ $EV_POST"
     return 0
   fi
   printf '✗ 判定 FAIL：adb 的输出（上面那几行）不算数，按下面这条安全路走，别自己去 uninstall：\n' >&2
+  printf '  若是 per-user 那一项红，处置命令在上面（本脚本**只打印不执行**，状态归人改）。\n' >&2
   reinstall_guide >&2
   return 1
 }
-
 # ─────────────────────────────────────────────────────────────────────────────
 # 模式二/三：sweep（只移不建）与 build（唯一正路）
 # ─────────────────────────────────────────────────────────────────────────────
@@ -505,6 +660,14 @@ if [ "$MODE" = verify ]; then
   # --verify / --verify --install 只认权威那颗：$APK 是 line-scoped 的，共用 scratch 上那颗从来不在候选里
   run_check "$APK" || exit 1
   [ -n "$INSTALL_TARGET" ] || { log "· --verify 只核验不装（要装就加 --install <adb目标>）；核验的是权威产物 $APK"; exit 0; }
+  # ── V4 在**唯一合法的装包入口**上咬这一口（`--verify --install` 才是装包那条路，闸门必须在这儿）──────
+  # 两条判据任一命中就拒：① 包体实况（aapt 读出来的那串）/ sidecar 说的身份里带 -dirty；② 当下工作区不干净。
+  # 实况优先：aapt 的 versionName 是烤进包体的那串，sidecar 只是它的影子。
+  V_SC_VN="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName 2>/dev/null || true)"
+  V_TREE_DIRTY="$(mb_git_dirty_count "$ROOT")" || V_TREE_DIRTY=""
+  mb_assert_install_allowed "${MB_OWN_VERSION_NAME:-$V_SC_VN}" "${V_TREE_DIRTY:-1}" \
+    || die "V4 拦下了：这一颗是脏包（身份带 -dirty 或工作区未提交），默认不许上设备 —— 确实要装就显式 MB_ALLOW_DIRTY=1，并在交活汇报里申报" 2
+  [ "${MB_DIRTY_DECLARED:-0}" = "1" ] && log "· 【申报】本轮走的是 V4 逃生口 MB_ALLOW_DIRTY=1：装的是脏包，屏幕上那一格会照实念 -dirty（不许抹掉）"
   # 装之前**再核一次** sha256：今天下午就是"校验通过 → 另一条线在两次拷贝之间重编 → 把我们骗去装了别人的包"
   run_check "$APK" || die "临装前复验不过：权威产物在校验之后被动过，这轮不装" 1
   verify_install "$INSTALL_TARGET" "$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName)" "$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionCode)" || exit 1
@@ -517,6 +680,42 @@ if [ "$MODE" = sweep ]; then
   sweep_outputs "manual-sweep"; exit 0
 fi
 
+# ── 工作区状态 + 本轮身份（V1 内容派生 / V4 脏就拒装）─────────────────────────────
+# **先算身份再进临界区**：V4 的拒装必须发生在"开编之前"，不能编完 20 分钟才说不让装。
+GIT_SHORT="$(mb_git_short "$ROOT")"
+GIT_HEAD="$(cd "$ROOT" && timeout 10 git rev-parse HEAD 2>/dev/null | tr -d '[:space:]')" || GIT_HEAD=""
+GIT_DIRTY="$(mb_git_dirty_count "$ROOT")" || GIT_DIRTY=""
+if [ -z "$GIT_DIRTY" ]; then
+  GIT_DIRTY=""; log "⚠ 读不到 git 工作区状态（没 git / 超时 / 不是仓库）—— V4 一侧按**脏**处理：这是保守侧，宁可拒装也不放脏包上机"
+fi
+GIT_DIRTY_FLAG=0; [ -n "${GIT_DIRTY:-}" ] && [ "$GIT_DIRTY" != "0" ] && GIT_DIRTY_FLAG=1
+export MB_PROJECT_ROOT="$ROOT" MB_FLUTTER_ARGS_FOR_FINGERPRINT="${FLUTTER_ARGS[*]:-}"
+FP_NOW="$(mb_build_input_fingerprint_hex)" || die "算不出构建输入指纹 —— 没有指纹就没有「输入未变」这件事，本轮不许复用旧产物，也不许硬编" 1
+mb_derive_identity "$LEDGER" "$GIT_SHORT" "$GIT_DIRTY_FLAG" "$LINE_ID" ${FORCE_REVISION:+--force-revision} ${FORCE_REVISION:+"$FORCE_REVISION"} "$SHARED_LEDGER" \
+  || die "派生本轮构建身份失败（见上面红字）" 1
+export MB_BUILD_ID MB_APP_ID_SUFFIX="$SUFFIX" MB_APP_ID="$EXPECTED_PACKAGE"
+BUILD_STARTED="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+BUILD_START_EPOCH="$(date +%s)"
+
+log "· 本轮身份（**内容的函数，不是构建的副产品**）："
+log "    versionName = $MB_VERSION_NAME        ← <git 短哈希>$([ "$GIT_DIRTY_FLAG" = 1 ] && echo ' + (-dirty)')·<lineId>，**里面没有时钟**"
+log "    versionCode = $MB_VERSION_CODE        ← 号的来源：$MB_ID_SOURCE（台账历史最大号 $MB_ID_BASELINE，上界 $MB_VERSION_CODE_MAX）"
+case "$MB_ID_SOURCE" in
+  reuse)  log "    台账里已经有「$MB_VERSION_NAME」这个身份 ⇒ **复用它的号 $MB_VERSION_CODE**，不 mint（这就是「一个 commit 只该有一个号」）" ;;
+  mint)   log "    台账里没有这个身份 ⇒ 取历史最大值 + 1 = $MB_VERSION_CODE（严格大于每一个历史号，倒退就判红）" ;;
+  forced) log "    ⚠ --force-revision：同一身份再抬一号（原因：$MB_ID_REASON）—— 原因会写进台账，谁抬的、为什么，事后查得到" ;;
+esac
+log "    构建输入指纹 = ${FP_NOW:0:16}…（Dart 全量 + 资源 + 原生侧 + 编译期注入 + 能力清单，只看内容不看 mtime）"
+log "    gitHead=${GIT_HEAD:-unknown}｜未提交改动 ${GIT_DIRTY:-未知} 个$([ "$GIT_DIRTY_FLAG" = 1 ] && echo '（身份里带 -dirty）')"
+
+# ── V4：dirty 就是脏 —— 默认拒绝 --install（要 MB_ALLOW_DIRTY=1 并申报）───────────────
+if [ -n "$INSTALL_TARGET" ]; then
+  mb_assert_install_allowed "$MB_VERSION_NAME" "${GIT_DIRTY:-1}" \
+    || die "V4 拦下了：这一轮是脏包，默认不许往设备上装（正路是把改动收进 HEAD；确实要装就 MB_ALLOW_DIRTY=1 并在汇报里申报）" 2
+else
+  [ "$GIT_DIRTY_FLAG" = 1 ] && log "· 本轮工作区是脏的（${GIT_DIRTY} 个改动）⇒ 身份带 -dirty。没带 --install，所以只是构建；真要装那一步会被 V4 拦。"
+fi
+
 # ── 进临界区：两把锁，顺序固定（先 scratch 后 line，两处同序就不会互锁死）────────────
 # 撞锁**只让路不杀人**：本脚本从不 kill 任何进程（要杀也只按 pid 文件 + kill -0 确认，见 CONTRACTS.md）。
 mb_lock "$LOCK_SCRATCH" || die "拿不到 scratch（共用落地区）的锁，本轮不编（本脚本不会去杀持锁的那个进程，只让路）" 1
@@ -527,33 +726,88 @@ ON_TRAP=1
 
 mkdir -p "$(dirname "$APK")" || die "建不出权威目录：$(dirname "$APK")" 1
 
-# ── 构建前：两个区域的现场产物都移开留证（**永不 rm**）────────────────────────
-sweep_outputs "pre-build"
-
-# ── 账本衔接：换到 line-scoped 目录不等于换掉历史（否则 versionCode 会退回旧分钟重演今天的坑）──
+# ── 账本衔接：换到 line-scoped 目录不等于换掉历史（否则 versionCode 会退回旧号重演今天的坑）──
 if [ ! -f "$LEDGER" ] && [ -f "$SHARED_LEDGER" ]; then
   log "· 权威 ledger 不存在，从共用 scratch 上的历史账本**复制**一份做正账（原文件一字不动，只读参考）："
   log "    $SHARED_LEDGER  →  $LEDGER"
   cp -p -- "$SHARED_LEDGER" "$LEDGER" || die "复制历史账本失败：$SHARED_LEDGER → $LEDGER" 1
 fi
 
-# ── 预留本轮身份（洞 1 的正解；共用历史账本一起参与"严格大于 + 不许重号"）───────
-GIT_SHORT="$(mb_git_short "$ROOT")"
-GIT_HEAD="$(cd "$ROOT" && timeout 10 git rev-parse HEAD 2>/dev/null | tr -d '[:space:]')" || GIT_HEAD=""
-GIT_DIRTY="$(cd "$ROOT" && timeout 10 git status --porcelain 2>/dev/null | head -20 | wc -l | tr -d ' ')" || GIT_DIRTY=""
-mb_reserve_identity "$LEDGER" "$GIT_SHORT" "$SHARED_LEDGER" || die "预留构建身份失败" 1
-export MB_BUILD_ID MB_VERSION_CODE MB_APP_ID_SUFFIX="$SUFFIX" MB_APP_ID="$EXPECTED_PACKAGE"
-BUILD_STARTED="$(date '+%Y-%m-%dT%H:%M:%S%z')"
-BUILD_START_EPOCH="$(date +%s)"
-log "· 本轮身份：versionName=$MB_BUILD_ID  versionCode=$MB_VERSION_CODE（epoch 分钟）  git=${GIT_SHORT}${GIT_DIRTY:+, 未提交改动 ${GIT_DIRTY} 个文件}"
-[ "${MB_ID_BUMP:-0}" -gt 0 ] && log "  （ledger 里已有用到 $(( MB_VERSION_CODE - MB_ID_BUMP )) 的记录，本轮往后让了 ${MB_ID_BUMP} 分钟以保证不重号）"
+# ── 输入未变 ⇒ 复用已有权威产物（**不重编、不 mint**）：止住"一个 commit 三个版本号"的那一刀 ──
+# 复用的条件必须**同时**成立，缺一条就重编（宁可多编一次，也不许把"看着像"的旧包端出去）：
+#   ① 权威产物在，且归属判定 = ours（包体实况 == sidecar == ledger，且带 capability 块）；
+#   ② 它 sidecar 里的身份**逐字等于**本轮派生出来的身份（vn 与 vc 都要对 —— 旧时代那种带时间戳的身份
+#      在这里就地对不上，于是必然重编，这正是"统一版本"要的效果）；
+#   ③ 它的 sidecar.buildInputFingerprint 逐字等于本轮现算的指纹（内容级，不看 mtime）；
+#   ④ 没有位置漂移（躺在它自己自证的权威位置上）。
+# `--force-revision <原因>` 是无条件重编 + 抬一号（原因进台账），留给"我就是知道要再出一版"的场合。
+REUSE_VERDICT=0
+if [ -n "$FORCE_REVISION" ]; then
+  log "· --force-revision（原因：$FORCE_REVISION）⇒ 无条件重编并抬一号；这一轮不走复用。"
+elif [ -f "$APK" ]; then
+  REUSE_VERDICT=1
+  mb_classify "$APK" "$EXPECTED_PACKAGE" "$LEDGER" "$SHARED_LEDGER" || REUSE_VERDICT=0
+  if [ "$REUSE_VERDICT" = 1 ] && [ -n "${MB_OWN_PATH_DRIFT:-}" ]; then
+    log "· 位置漂移 ⇒ 不复用：${MB_OWN_PATH_DRIFT}"
+    REUSE_VERDICT=0
+  fi
+  if [ "$REUSE_VERDICT" = 1 ]; then
+    sc_vn="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName || true)"
+    sc_vc="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionCode || true)"
+    sc_fp="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" buildInputFingerprint || true)"
+    [ "$sc_vn" = "$MB_VERSION_NAME" ] || { log "· 权威产物身份是 ${sc_vn:-空}，本轮派生的是 $MB_VERSION_NAME ⇒ 不是同一颗，重编。"; REUSE_VERDICT=0; }
+    [ "$sc_vc" = "$MB_VERSION_CODE" ] || { log "· 权威产物 versionCode 是 ${sc_vc:-空}，本轮台账给的号是 $MB_VERSION_CODE ⇒ 号与产物不同源，重编。"; REUSE_VERDICT=0; }
+    if [ "${sc_fp:-}" != "$FP_NOW" ]; then
+      log "· 构建输入变了（或这颗没有指纹块）⇒ 重编："
+      log "    现场 sidecar.buildInputFingerprint = ${sc_fp:-（没有这一项：V1 之前的产物）}"
+      log "    本轮现算                      = $FP_NOW"
+      REUSE_VERDICT=0
+    fi
+  fi
+else
+  log "· 权威目录里没有产物（$APK）⇒ 本轮必须构建"
+fi
+
+if [ "$REUSE_VERDICT" = 1 ]; then
+  log ""
+  log "✓ 无需重编：输入未变，复用 $MB_VERSION_NAME（versionCode=$MB_VERSION_CODE，与台账一字不差）"
+  log "  依据：构建输入指纹逐字相等（$FP_NOW），且这颗权威产物的包体实况 == sidecar == ledger、capability 块在、位置没漂。"
+  log "  这一轮**没有 mint 新号、没有重编、没有 mv**：ledger 一行都不写，quarantine 一件都不进。"
+  log "  确实要再出一版（同身份第 2 版）：bash scripts/agent_build.sh --force-revision \"<为什么>\""
+  # 复用 ≠ 免检：照样跑一遍完整核验（sha / sidecar / ledger / capability / 位置），不过就不上岗
+  run_check "$APK" || die "复用前一秒的完整核验没过 —— 这一颗不能上岗，重编或按红字处置" 1
+  ON_TRAP=0
+  mb_unlock || true
+  log ""
+  log "✓ 本轮完成（**复用，未重编**）。权威产物：$APK"
+  log "  versionName  $MB_VERSION_NAME"
+  log "  versionCode  $MB_VERSION_CODE（来源：复用台账）"
+  log "  sha256       ${MB_OWN_SHA:-?}"
+  log "  输入指纹      ${FP_NOW:0:16}…（与 sidecar 里那份逐字相等）"
+  log "  屏幕对账：「我的」页最底部那行应显示 $MB_VERSION_NAME $EXPECTED_PACKAGE，长按可复制"
+  if [ -n "$INSTALL_TARGET" ]; then
+    log ""
+    log "· 装之前**再核一次** sha256（今天下午那次就死在「校验通过 → 两次拷贝之间被重编 → 装了别人的」）："
+    run_check "$APK" || die "临装前复验不过：权威产物在校验之后被动过，这轮不装" 1
+    verify_install "$INSTALL_TARGET" "$MB_VERSION_NAME" "$MB_VERSION_CODE" || exit 1
+  fi
+  exit 0
+fi
+
+# ── 真要构建才走到这里：先把两个区域的现场产物移开留证（**永不 rm**），再登记本轮的号 ──
+sweep_outputs "pre-build"
+
+# 号在锁内**重新派生一次**（锁外那次只给 V4 闸门与复用判定用；并发时以锁内这次为准）
+mb_derive_identity "$LEDGER" "$GIT_SHORT" "$GIT_DIRTY_FLAG" "$LINE_ID" ${FORCE_REVISION:+--force-revision} ${FORCE_REVISION:+"$FORCE_REVISION"} "$SHARED_LEDGER" \
+  || die "锁内派生身份失败" 1
+export MB_BUILD_ID MB_VERSION_CODE
 if [ "${MB_NO_MONOTONIC_CODE:-0}" = "1" ]; then
   log "⚠ MB_NO_MONOTONIC_CODE=1：本轮不动 versionCode（沿用 pubspec 的 flutter.versionCode）—— 同版本 -r 会被静默跳过，只在特殊对账时用"
   unset MB_VERSION_CODE
 else
-  mb_ledger_record "$LEDGER" "$MB_VERSION_CODE" "$MB_BUILD_ID" "$GIT_SHORT" "$EXPECTED_PACKAGE" "planned"
+  # 登记"预留"：编失败也认账（号不许回收，回收就是重演"同版本被跳过"）。原因与指纹一起落账，事后查得到。
+  mb_ledger_record "$LEDGER" "$MB_VERSION_CODE" "$MB_VERSION_NAME" "$GIT_SHORT" "$EXPECTED_PACKAGE" "planned" "${MB_ID_REASON:-}" "$FP_NOW"
 fi
-
 
 # ── 构建 ─────────────────────────────────────────────────────────────────────
 log "· 构建：MB_APP_ID_SUFFIX=$SUFFIX → $EXPECTED_PACKAGE（身份经 MB_BUILD_ID/MB_VERSION_CODE 注入 gradle）"
@@ -571,13 +825,26 @@ NEW_MTIME="$(mb_mtime "$SCRATCH_APK")"
 NEW_SHA="$(mb_sha256 "$SCRATCH_APK")"
 [ -n "$NEW_SHA" ] || die "算不出产物 sha256" 1
 NEW_SIZE="$(stat -c %s "$SCRATCH_APK" 2>/dev/null || echo 0)"
-# 与本轮之前移开的任何一颗都不许同 sha（同 sha = 压根没重新出包）—— 两个 quarantine 都要查
+# 与本轮之前移开的任何一颗同 sha ⇒ **只有在那一颗的身份不是本轮身份时**才算僵尸。
+# 这条在 V1 之前是无条件红的（那时身份里带分钟，同 sha 只可能是"根本没重新出包"）。现在身份里没有时钟：
+# 同一身份 + 同一内容的重编**逐字一样才是对的** —— 拿同 sha 当"没干活"的证据，会把自己的确定性判成事故
+# （2026-12-02 实测踩过：指纹误把 CMake 的 .cxx 算进去 ⇒ 复用判否 ⇒ 重编出一颗与上一轮逐字相同的包 ⇒ 被判僵尸，
+#   而那时包体身份、sha、sidecar、ledger 全都是对的，四条判据里三条绿的 —— 假红比假绿更让人不敢信这套东西）。
+# 僵尸仍然由三条抓死，一条没松：① 构建前 scratch/权威都被 sweep 腾空（上面）② mtime ≥ 本次构建开始（上面那条 die）
+# ③ 包体实况的 package/versionName/versionCode == 本轮身份（下面 aapt 那三条）。
 for QD in "$QUARANTINE" "$LINE_QUARANTINE"; do
   [ -d "$QD" ] || continue
   while IFS= read -r q; do
     [ -f "$q" ] || continue
     if [ "$(mb_sha256 "$q")" = "$NEW_SHA" ]; then
-      die "产物与 $QD 里的 $(basename "$q") sha256 完全相同（$NEW_SHA）—— 构建其实没重新出包，别装" 1
+      qid="$(mb_sidecar_get "${q}.manifest.json" versionName 2>/dev/null || true)"
+      [ -n "$qid" ] || qid="$(mb_sidecar_get "${q%.apk}.manifest.json" versionName 2>/dev/null || true)"
+      if [ -z "$qid" ] && mb_badging "$q" 2>/dev/null; then qid="${MB_BADGE_VERSION_NAME:-}"; fi
+      if [ "$qid" = "$MB_BUILD_ID" ]; then
+        log "· 与 $QD 里的 $(basename "$q") 逐字相同 —— 但**它的身份就是本轮身份**（$qid）⇒ 这是确定性重编，不是僵尸（僵尸看 mtime 与身份那三条）"
+        continue
+      fi
+      die "产物与 $QD 里的 $(basename "$q") sha256 完全相同（$NEW_SHA），而那颗的身份是「${qid:-读不出}」≠ 本轮「$MB_BUILD_ID」—— 换了身份却一个字节都没变 = gradle 没真出包（或没吃到注入），别装" 1
     fi
   done < <(find "$QD" -maxdepth 1 -type f -name '*.apk' 2>/dev/null)
 done
@@ -632,7 +899,9 @@ fi
 # 装配调用点）算出来，**不读任何 UI 展示用的东西** —— 屏幕上写着有、端上没读，那种假开关就是这么来的。
 export MB_SC_SHA="$NEW_SHA" MB_SC_PACKAGE="$MB_BADGE_PACKAGE" MB_SC_VERSION_NAME="$MB_BADGE_VERSION_NAME"
 export MB_SC_VERSION_CODE="${MB_BADGE_VERSION_CODE:-0}" MB_SC_GIT_HEAD="${GIT_HEAD:-unknown}" MB_SC_DIRTY="${GIT_DIRTY:-}"
-export MB_SC_EPOCH_MINUTE="${MB_VERSION_CODE:-0}" MB_SC_BUILT_AT="$BUILD_STARTED"
+export MB_SC_EPOCH_MINUTE="$(mb_epoch_minute_now)" MB_SC_BUILT_AT="$BUILD_STARTED"
+export MB_SC_MINTED_AT="$BUILD_STARTED" MB_SC_ID_SOURCE="${MB_ID_SOURCE:-unknown}" MB_SC_ID_BASELINE="${MB_ID_BASELINE:-0}"
+export MB_SC_ID_REASON="${MB_ID_REASON:-}" MB_SC_INPUT_FINGERPRINT="${FP_NOW:-}" MB_SC_REUSED=0
 export MB_SC_BUILDER="scripts/agent_build.sh $SCRIPT_VERSION" MB_SC_SUFFIX="$SUFFIX"
 export MB_SC_ARGS="${FLUTTER_ARGS[*]:-}${MB_BASE_URL:+ MB_BASE_URL=$MB_BASE_URL}"
 # 位置自证三项：sidecar 自己写清"我是哪条线的、权威位置在哪、从哪个 scratch 搬来的"。
@@ -667,7 +936,7 @@ print("档位 智能体=%s 复刻=%s ｜ 工具 %s 把（含 %s）｜ skills 注
 log "· 能力清单（从构建输入算）：${CAP_SUMMARY}"
 
 SIDECAR="$(mb_write_sidecar "$APK")" || die "sidecar 写不出来" 1
-[ -n "${MB_VERSION_CODE:-}" ] && mb_ledger_seal "$LEDGER" "$MB_VERSION_CODE" "$MB_BUILD_ID" "$GIT_SHORT" "$NEW_SHA" "$EXPECTED_PACKAGE"
+[ -n "${MB_VERSION_CODE:-}" ] && mb_ledger_seal "$LEDGER" "$MB_VERSION_CODE" "$MB_VERSION_NAME" "$GIT_SHORT" "$NEW_SHA" "$EXPECTED_PACKAGE" "$FP_NOW"
 
 # 写完立刻回读一遍自证（写完就错，比不写还坏）
 [ "$(mb_sidecar_get "$SIDECAR" sha256)" = "$NEW_SHA" ] || die "sidecar 回读的 sha256 对不上，sidecar 本身不可信" 1
@@ -691,12 +960,12 @@ log "✓ 本轮完成。**权威产物（要装的就是这一颗）**：$APK"
 log "  sha256       $NEW_SHA"
 log "  package      $MB_BADGE_PACKAGE"
 log "  versionName  $MB_BADGE_VERSION_NAME"
-log "  versionCode  ${MB_BADGE_VERSION_CODE:-?}（epoch 分钟；本轮严格大于上一轮）"
+log "  versionCode  ${MB_BADGE_VERSION_CODE:-?}（来源：${MB_ID_SOURCE:-?}，台账历史最大号 ${MB_ID_BASELINE:-?}；**不是墙钟**）"
 log "  mtime        $(date -d "@$NEW_MTIME" '+%F %T')"
 log "  gitHead      ${GIT_HEAD:-unknown}$( [ -n "${GIT_DIRTY:-}" ] && [ "${GIT_DIRTY:-0}" != "0" ] && printf '（工作区有 %s 个未提交改动 —— 屏幕上的号只到 HEAD，未提交的部分不在这个号里）' "$GIT_DIRTY" )"
 log "  sidecar      $SIDECAR（lineId=$LINE_ID, authoritativePath=$APK, scratchPath=$SCRATCH_APK）"
 log "  ledger       $LEDGER"
-log "  身份恒等式    versionCode*60 == epoch(versionName 的 12 位戳, $MB_TZ) ；--check 会验它"
+log "  身份不变量    新产物：身份里无时间戳 + versionCode == 台账为该身份登记的那个号；legacy 产物才验 versionCode*60==epoch(12 位戳)。--check 都验"
 log ""
 log "✗ 别再碰这个：$SCRATCH_APK"
 log "  它是 gradle 的落地区（两条线共用），本轮产物已经 mv 走；上面此刻躺着的任何一颗都属于别人 —— 只能移走不能删，"
@@ -705,7 +974,7 @@ log ""
 log "  下游装包前自证核验（**别看文件名，只认权威那颗 + sidecar 六项：sha256/versionName/package/mtime/gitHead/capability**）："
 log "    bash scripts/agent_build.sh --check                      # 默认就是权威那颗"
 log "    bash scripts/mb_apk_identity.sh verify '$APK' '$EXPECTED_PACKAGE' '$LEDGER' '$SHARED_LEDGER'"
-log "  装（回读双确认，adb 的 Success 不算数）："
+log "  装（**回读五件套**，adb 的 Success 不算数：身份/号/lastUpdateTime/设备侧字节逐字/前台用户可用性）："
 log "    bash scripts/agent_build.sh --verify --install <adb目标>   # 或直接：adb -s <目标> install -r '$APK' 然后回读 dumpsys"
 log ""
 reinstall_guide

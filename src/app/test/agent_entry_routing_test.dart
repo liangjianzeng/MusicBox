@@ -83,15 +83,18 @@ void main() {
       expect(showAssistantDockAt(cfg(true), 3), isFalse);
     });
 
-    test('其余各格照旧给；第 4 格退回「人格」时也必须给', () {
+    test('其余各格照旧给；第 4 格**任何情况**都不给（老板 2026-12-02 拍板后它恒为智能体）', () {
       for (final t in [0, 1, 2, 4]) {
         expect(showAssistantDockAt(cfg(true), t), isTrue,
             reason: '第 $t 格与智能体无关，不该被顺带砍掉');
       }
-      expect(showAssistantDockAt(cfg(false), 3), isTrue,
-          reason: '灰度未命中时第 4 格是「人格」页，助手入口必须照常在场');
-      expect(showAssistantDockAt(null, 3), isTrue,
-          reason: '配置还没下来时按"关"处理，不能给出一条空底栏');
+      // 2026-12-02 拍板之前这里是 `isTrue`，理由是「灰度未命中时第 4 格是『人格』页，助手入口必须照常在场」。
+      // 拍板之后第 4 格**恒为智能体**（kAgentSlotAlwaysVisible），"退回人格"这一支已不存在 ⇒ 恒不给。
+      // 这条断言留着而不是删掉：谁要把 `kAgentSlotAlwaysVisible` 改回跟灰度走，这里就会红。
+      expect(showAssistantDockAt(cfg(false), 3), isFalse,
+          reason: '第 4 格恒为智能体，不再随灰度退回「人格」⇒ 助手入口恒不给');
+      expect(showAssistantDockAt(null, 3), isFalse,
+          reason: '配置没下来也一样 —— 不许再拿"离线/没配置"把这一格换成人格、顺手把助手入口放回来');
     });
   });
 }

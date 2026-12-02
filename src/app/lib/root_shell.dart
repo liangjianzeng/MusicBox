@@ -15,8 +15,8 @@ import 'features/assistant/assistant_surface.dart';
 import 'features/assistant/assistant_state.dart';
 import 'features/library/library_page.dart';
 import 'features/me/me_page.dart';
-import 'features/mv/mv_page.dart';
 import 'features/persona/persona_page.dart';
+import 'features/mv/mv_page.dart';
 import 'features/agent/agent_bootstrap.dart';
 import 'features/agent/ui/agent_cocreate_page.dart';
 import 'features/creation/tier_config.dart';
@@ -126,10 +126,14 @@ class _RootShellState extends ConsumerState<RootShell> {
                       CreatePage(keyboardOpen: keyboardOpen),
                       const LibraryPage(),
                       const MvPage(),
-                      // 第 4 槽位数据驱动（D-3）：伴创灰度命中就顶替「人格」，**始终 5 个 tab**，
-                      // 不破"不加第六个一级页"的红线。人格在灰度开启时从「我的 → 声音与人格」进入，
-                      // 所以这个 swap 必须与 me_page 的入口同批上线，单独上线会让人格变成孤儿页。
-                      cocreateEnabledOf(rc)
+                      // 第 4 槽位 = **智能体，写死**（老板 2026-12-02 拍板：「任何情况必须显示为智能体，
+                      // 固定的。别再扯什么离线」）。以前这里跟着远端灰度位走，配置没落地就静默换成「人格」，
+                      // 服务器一不通屏幕上就没有智能体入口 —— 老板原话「什么傻逼版本，智能体都不带」。
+                      // 数量仍恒为 5，不破「不加第六个一级页」的红线；人格页不会成孤儿页：
+                      // 「我的 → 声音与人格」那条入口在 me_page 里是无条件挂着的。
+                      // 唯一铰链 = kAgentSlotAlwaysVisible（具名、可被机检与用例钉住）：
+                      // 机器检查要求这一格的**条件必须是这个常量**，不是 cocreateEnabledOf(rc)（见 verify_agent_ui.mjs）。
+                      kAgentSlotAlwaysVisible
                           ? const AgentCocreatePage(tierLabel: '智能体')
                           : const PersonaPage(),
                       const MePage(),
@@ -158,9 +162,11 @@ class _RootShellState extends ConsumerState<RootShell> {
 ///
 /// 刻意抽成纯函数而不是埋在 widget 里：这条是产品口径（"智能体下面就别出助手的入口链接了"），
 /// 得起个名字、能被用例直接钉住，而不是靠人眼在 build 里数 `if`。
-/// 注意灰度未命中时第 4 格是「人格」页 —— 那时助手入口必须照常给，别把它一起砍了。
+/// 2026-12-02 起第 4 格**恒为智能体**（老板拍板，见 kAgentSlotAlwaysVisible），所以那一格恒不给助手入口。
+/// `rc` 参数留着是为了不打断既有调用与用例；以前"灰度未命中 ⇒ 第 4 格是人格 ⇒ 助手入口照常给"
+/// 那一支已经随之下线（人格页本身没死，入口在「我的 → 声音与人格」）。
 bool showAssistantDockAt(RemoteConfig? rc, int tab) =>
-    !(cocreateEnabledOf(rc) && tab == 3);
+    !(kAgentSlotAlwaysVisible && tab == 3);
 
 /// 离线兜底提示：游客登录连续失败时展示（每 10s 自动重试，恢复在线后自动消失）。
 ///
@@ -328,9 +334,13 @@ class _BottomNav extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     // 与 RootShell 的 IndexedStack 共享 tab：用 holder Provider 同步
     final tab = ref.watch(_tabProvider);
-    final rc = ref.watch(remoteConfigProvider);
-    // 列表顺序即显示顺序；第 4 槽位随灰度换人，数量恒为 5（红线：不新增底部一级页）
-    final cocreate = cocreateEnabledOf(rc);
+    // 列表顺序即显示顺序；数量恒为 5（红线：不新增底部一级页）。
+    // 第 4 槽位**不再随灰度换人**（老板 2026-12-02 拍板，判据见 kAgentSlotAlwaysVisible 的注释）：
+    // 任何情况都显示「智能体」，离线/配置没下来都不许把它换回「人格」。
+    // 写成 final 而不是 const：让上面那个三元与下面「人格」那一支都不被常量折叠成死代码 ——
+    // 它们是这条拍板的反面证据，也是撤销时的落点（删掉就等于把"以前会换成人格"这段历史抹了）。
+    // ignore: prefer_const_declarations
+    final cocreate = kAgentSlotAlwaysVisible;
     final destinations = <NavigationDestination>[
       const NavigationDestination(icon: Icon(Icons.auto_awesome), label: '创建'),
       const NavigationDestination(icon: Icon(Icons.library_music), label: '曲库'),

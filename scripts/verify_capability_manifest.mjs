@@ -30,7 +30,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const APP = path.join(ROOT, 'src', 'app');
@@ -54,9 +54,44 @@ const DEFAULT_APK = path.join(AUTH_DIR, 'app-debug.apk');
 const DEFAULT_LEDGER = path.join(AUTH_DIR, '.mb-identity.ledger');
 const SHARED_LEDGER = path.join(APK_DIR, '.mb-identity.ledger');
 
-// 身份形状与 scripts/mb_apk_identity.sh 的 MB_ID_RE、端侧 build_number.dart 的 _gitStamp 同源。
-// 三处必须一致：改这里不改别处，就会出现"机检绿、屏幕上那一格却是灰的"。
-const ID_RE = /^([0-9a-fA-F]{7,40}|unknown)-\d{12}$/;
+// 身份形状：**唯一真源是 scripts/mb_apk_identity.sh 的 MB_ID_RE_CANON**，这里只是它的镜像（两处不同口径
+// 就会出现"机检绿、构建侧红"那种自相矛盾，所以 ① 的形状判定与 ② 的 --self-test 都从这里读）。
+//   · V1（2026-12-02 起，唯一入口只发这一种）：`<git7>[-dirty]·<lineId>`，例 `8098209·agent` —— **里面没有时钟**；
+//   · legacy：`<git>-<12 位分钟戳>`，2026-12-02 之前那批（`8098209-202612021639`），**只用于认旧物**，
+//     拿它 mint 新号就是违约（V1：身份里不许出现时间戳）—— 所以这里还有一条"新产物不许是 legacy 形状"的判定。
+const ID_RE_CANON = /^([0-9a-fA-F]{7,40}|unknown)(-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const ID_RE_LEGACY = /^([0-9a-fA-F]{7,40}|unknown)-\d{12}$/;
+const ID_RE = /^(?:(?:[0-9a-fA-F]{7,40}|unknown)(?:-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}|(?:[0-9a-fA-F]{7,40}|unknown)-\d{12})$/;
+// 与 mb_apk_identity.sh 的"≥8 位连续数字就是时间戳混进身份"同一条判据
+const TS_IN_ID = /[0-9]{8,}/;
+
+const IDENTITY_SH = path.join(ROOT, 'scripts', 'mb_apk_identity.sh');
+const EVIDENCE_ROOT = process.env.MB_EVIDENCE_ROOT || path.join(ROOT, 'tmp', 'evidence');
+/** 找那份"实物"：tmp/evidence/<机>-<身份>/dumpsys-peruser*.txt 里最新、且真带 User 块的那一份。
+ *  找不到就返回 null —— 调用方必须把"未做"明打明写出来（实物禁令：没有实物就不许有那条判词）。 */
+function pickPeruserEvidence() {
+  if (process.env.MB_PERUSER_EVIDENCE) {
+    return fs.existsSync(process.env.MB_PERUSER_EVIDENCE) ? process.env.MB_PERUSER_EVIDENCE : null;
+  }
+  if (!fs.existsSync(EVIDENCE_ROOT)) return null;
+  const cands = [];
+  for (const d of fs.readdirSync(EVIDENCE_ROOT, { withFileTypes: true })) {
+    if (!d.isDirectory()) continue;
+    const dir = path.join(EVIDENCE_ROOT, d.name);
+    for (const f of fs.readdirSync(dir)) {
+      if (!/^dumpsys-peruser.*\.txt$/.test(f)) continue;
+      const p = path.join(dir, f);
+      let st; try { st = fs.statSync(p); } catch { continue; }
+      if (!st.size) continue;
+      const t = fs.readFileSync(p, 'utf8');
+      if (!/^[ \t]*User [0-9]+:/m.test(t)) continue;          // 连 User 块都没有的"实物"不算实物
+      if (!/installed=/.test(t)) continue;
+      cands.push({ p, mtime: st.mtimeMs });
+    }
+  }
+  cands.sort((a, b) => b.mtime - a.mtime);
+  return cands.length ? cands[0].p : null;
+}
 
 const SIDECAR_REQUIRED_FIELDS = ['sha256', 'versionName', 'versionCode', 'package', 'mtime', 'gitHead'];
 
@@ -574,13 +609,32 @@ function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
   oks.push(`sidecar：${rel(sidecarPath)}`);
 
   // ① 身份形状与单调性（"装旧包"就是死在这两条上：同版本 -r 被静默跳过而 adb 照样回 Success）
-  if (!ID_RE.test(String(sc.versionName ?? ''))) {
-    reds.push(`versionName=${sc.versionName} 不合身份形状（应匹配 ${ID_RE}）—— 这颗不是本入口编的，或 gradle 没吃到注入`);
-  } else oks.push(`versionName=${sc.versionName} 合身份形状`);
+  const vnStr = String(sc.versionName ?? '');
+  const isLegacy = ID_RE_LEGACY.test(vnStr);
+  if (!ID_RE.test(vnStr)) {
+    reds.push(`versionName=${sc.versionName} 不合身份形状（新形状 ${ID_RE_CANON}；legacy ${ID_RE_LEGACY}）—— 这颗不是本入口编的，或 gradle 没吃到注入`);
+  } else if (isLegacy) {
+    // 旧产物继续收（它确实是本入口 2026-12-02 之前编的，ledger 里有它），但要说破它是上一时代的形状：
+    // 换算法那一刻若把自己的历史判成"陌生"再 mv 走，就是拿刀砍自己上一轮。
+    warns.push(`versionName=${vnStr} 是 **legacy 形状**（<git>-<12 位分钟戳>，号从墙上时钟派生）—— 认它是我们的，但 V1 之后不再派生这种身份；新构建应念 <git7>[-dirty]·<lineId>`);
+    oks.push(`legacy 产物按其老规则验（versionCode*60 == epoch(12 位戳)，见 scripts/agent_build.sh --check）`);
+  } else {
+    if (TS_IN_ID.test(vnStr)) reds.push(`versionName=${vnStr} 里带 ≥8 位连续数字 —— **时间戳混进身份了**（V1 禁止：身份必须是内容的函数，不是构建的副产品）`);
+    else oks.push(`versionName=${vnStr} 合 V1 身份形状（<git7>[-dirty]·<lineId>，里面没有时钟）`);
+    // 新产物必须自证"这个号是从台账哪儿来的"，说不出来源的号就是有人在别处另算身份
+    const src = String(sc.identitySource ?? '');
+    if (!['reuse', 'mint', 'forced'].includes(src)) {
+      reds.push(`sidecar 缺 identitySource（要 reuse|mint|forced）—— 说不出「这个号来自台账的哪一行」的产物不予采信`);
+    } else oks.push(`sidecar.identitySource=${src}（versionCode 的来源，台账派生而非墙钟）`);
+    const fp = String(sc.buildInputFingerprint ?? '');
+    if (!/^[0-9a-f]{64}$/.test(fp)) {
+      reds.push(`sidecar 缺 buildInputFingerprint（64 位十六进制）—— 没有它就没有「输入未变 ⇒ 不重编、不 mint」这件事，"一个 commit 三个版本号"就是这么来的`);
+    } else oks.push(`sidecar.buildInputFingerprint=${fp.slice(0, 12)}…（复用判定与本轮现算的那份对得上才允许不重编）`);
+  }
 
   const m = Number(sc.versionCode);
   if (!Number.isInteger(m) || m <= 0) {
-    reds.push(`versionCode=${sc.versionCode} 不是正的 epoch 分钟 —— 单调性无从证明`);
+    reds.push(`versionCode=${sc.versionCode} 不是正的整数 —— 号的单调性无从证明（V1：号是台账派生的确定性整数）`);
   } else if (exists(ledgerPath)) {
     const rows = fs.readFileSync(ledgerPath, 'utf8').split('\n')
       .filter((l) => l && !l.startsWith('#'))
@@ -590,9 +644,9 @@ function checkArtifact({ sidecarPath, apkPath, ledgerPath, manifest }) {
     const ms = [...new Set(rows.map((r) => r.m))];
     let prev = -1, back = null;
     for (const x of ms) { if (x <= prev && back === null) back = `${prev} → ${x}`; prev = x; }
-    if (back) reds.push(`ledger 里 versionCode 出现倒退/重号（${back}）—— 同版本 -r 会被 PackageManager 静默跳过`);
+    if (back) reds.push(`ledger 里 versionCode 出现倒退/重号（${back}）—— 同版本 -r 会被 PackageManager 静默跳过（V1：号从台账派生，就必须严格大于它之前的每一个号）`);
     const max = ms.length ? Math.max(...ms) : 0;
-    if (m !== max) reds.push(`sidecar.versionCode=${m} 不是 ledger 里最大的那个（最大 ${max}）—— 这颗包比 ledger 上最新一轮旧，装上去就是"打包把能力弄丢"的错觉来源`);
+    if (m !== max) reds.push(`sidecar.versionCode=${m} 不是 ledger 里最大的那个（最大 ${max}）—— 这颗包比 ledger 上最新一轮旧，装上去就是"打包把能力弄丢"的错觉来源（V1 之下只有 --force-revision 会让同一身份出现更大的号，那种情况这颗就是被抬下去的旧版）`);
     const row = rows.find((r) => r.m === m);
     if (!row) reds.push(`ledger（${rel(ledgerPath)}）里没有 M=${m} 的记录 —— 没登记的号不许上岗`);
     else if (row.vn !== sc.versionName) reds.push(`ledger 说 M=${m} 的 versionName 是 ${row.vn}，sidecar 写的是 ${sc.versionName} —— 号与串不同源，一定有人在别处另算了身份`);
@@ -702,6 +756,159 @@ function selfTest() {
     return 1;
   }
   console.log(green(`判定器在残缺清单上报出 ${reds.length} 条红（缺档位 / 缺必需工具 / skills 为 0 / 下发没人拉，四类都咬到了）`));
+
+  // ────────────────────────────────────────────────────────────────────────────
+  // 档 5（V1）：身份是**内容的函数** —— 同一份内容重复派生必须逐字一样，且身份里不许出现时间戳。
+  // 调的是 scripts/mb_apk_identity.sh 这个唯一真源（bash 那份），**不在这里另算一遍** ——
+  // 在这儿另算一次，"机检绿而构建侧另算了一套"那种自相矛盾就又回来了（今天三个版本号的本体）。
+  // ────────────────────────────────────────────────────────────────────────────
+  console.log(head('自检（V1）：同一份内容重复派生身份 ⇒ 必须逐字一样；身份里出现时间戳 ⇒ 必须咬'));
+  // 红字一律走 stderr（与闸门脚本一个口径），所以成败两条路都必须把 stdout+stderr 一起收回来判。
+  const sh = (args, input, env) => {
+    const r = spawnSync('bash', args, { cwd: ROOT, encoding: 'utf8', input, env: { ...process.env, ...(env || {}) } });
+    if (r.error) return { rc: 127, out: String(r.error.message) };
+    return { rc: r.status ?? 1, out: `${r.stdout || ''}${r.stderr || ''}` };
+  };
+  const idArgs = (dirty) => [IDENTITY_SH, 'identity', ROOT, dirty, LINE_ID, DEFAULT_LEDGER, SHARED_LEDGER];
+  const a1 = sh(idArgs('0')), a2 = sh(idArgs('0')), aDirty = sh(idArgs('1'));
+  const grab = (out, key) => (out.match(new RegExp('^' + key + '=(.*)$', 'm')) || [])[1] || '';
+  if (a1.rc !== 0 || a2.rc !== 0) {
+    console.log(red(`身份派生跑不起来（rc=${a1.rc}/${a2.rc}）：\n${a1.out || a2.out}`)); return 1;
+  }
+  if (a1.out !== a2.out) {
+    console.log(red('同一份内容两次派生身份**不一样** —— 说明身份里还藏着时钟（今天一个 commit 连出三个号就是这么来的）：'));
+    console.log(a1.out.split('\n').map((l) => '    A| ' + l).join('\n') + '\n' + a2.out.split('\n').map((l) => '    B| ' + l).join('\n'));
+    return 1;
+  }
+  const idClean = grab(a1.out, 'versionName'), idDirty = grab(aDirty.out, 'versionName');
+  const vcClean = grab(a1.out, 'versionCode');
+  if (!ID_RE_CANON.test(idClean)) { console.log(red(`派生出的身份不合 V1 形状：'${idClean}'（应匹配 ${ID_RE_CANON}）`)); return 1; }
+  if (TS_IN_ID.test(idClean)) { console.log(red(`派生出的身份里带 ≥8 位连续数字（时间戳混进身份，V1 禁止）：'${idClean}'`)); return 1; }
+  if (!/^[0-9]+$/.test(vcClean) || Number(vcClean) <= 0) { console.log(red(`派生出的 versionCode 不是正整数：'${vcClean}'`)); return 1; }
+  if (!/-dirty·/.test(idDirty)) { console.log(red(`dirty=1 时身份没带 -dirty（V4 的第一半就废了）：'${idDirty}'`)); return 1; }
+  console.log(green(`同一份内容两次派生逐字一样：${idClean} / versionCode=${vcClean}（身份里无时钟）；dirty=1 ⇒ ${idDirty}`));
+
+  // ────────────────────────────────────────────────────────────────────────────
+  // 档 6（V4）：dirty 就是脏 —— 脏包默认必须被拒装，MB_ALLOW_DIRTY=1 才放行且必须申报。
+  // ────────────────────────────────────────────────────────────────────────────
+  console.log(head('自检（V4）：脏包默认拒装；MB_ALLOW_DIRTY=1 才放行（且日志里必须"申报"）'));
+  const idBase = idClean.replace(/-dirty·/, '·');
+  const denied = sh([IDENTITY_SH, 'install-allowed', `${idBase.replace(/·.*/, '')}-dirty·${LINE_ID}`, '3'], undefined, { MB_ALLOW_DIRTY: '' });
+  if (denied.rc === 0) { console.log(red('V4 失效：身份带 -dirty 且 gitDirty=3，install-allowed 竟然放行了 —— 脏包能直接上老板点名的机器')); return 1; }
+  if (!/V4 拒装/.test(denied.out) || !/MB_ALLOW_DIRTY/.test(denied.out)) {
+    console.log(red('V4 拒装了但没说清逃生口（红字里要出现 MB_ALLOW_DIRTY 与"申报"），现场没人知道怎么合法放行：\n' + denied.out)); return 1;
+  }
+  const allowed = sh([IDENTITY_SH, 'install-allowed', `${idBase.replace(/·.*/, '')}-dirty·${LINE_ID}`, '3'], undefined, { MB_ALLOW_DIRTY: '1' });
+  if (allowed.rc !== 0 || !/【申报】/.test(allowed.out)) { console.log(red('MB_ALLOW_DIRTY=1 没有"放行 + 申报"两件事都做：\n' + allowed.out)); return 1; }
+  const cleanPass = sh([IDENTITY_SH, 'install-allowed', idBase, '0'], undefined, { MB_ALLOW_DIRTY: '' });
+  if (cleanPass.rc !== 0) { console.log(red('干净身份（无 -dirty、gitDirty=0）被 V4 误拦 —— 这条会把正常构建一起堵死：\n' + cleanPass.out)); return 1; }
+  console.log(green('脏包被拒（红字含 MB_ALLOW_DIRTY），MB_ALLOW_DIRTY=1 放行且打了【申报】，干净包不误拦'));
+
+  // ────────────────────────────────────────────────────────────────────────────
+  // 档 7 / 档 8（V3）：**per-user 判档 —— 存在性以实物为前提**（实物禁令，与 V1/V2 同级）。
+  //   实物 = tmp/evidence/<机>-<身份>/dumpsys-peruser.txt（`adb … shell dumpsys package <pkg>` 原样重定向）。
+  //   实物不在 ⇒ 这两档**不许存在**，并且必须明打明写「per-user 判档：未做（缺 dumpsys-peruser.txt 实物）」，
+  //   绝不静默 rc=0 让下一轮读成"过了"。（`--self-test` rc=0 只证明**已有档没退化**，不证明新档存在。）
+  //   喂进去的是**那份实物**（含两种形状的回归都从它的字节里变形派生），不是我照着记忆敲的字面串。
+  // ────────────────────────────────────────────────────────────────────────────
+  console.log(head('自检（V3）：per-user 判档 —— 喂真实物；缺实物就明写"未做"，不静默绿'));
+  let peruserState = '未做';
+  const ev = pickPeruserEvidence();
+  if (!ev) {
+    console.log(amber('per-user 判档：**未做（缺 dumpsys-peruser.txt 实物）**'));
+    console.log(amber('  按实物禁令：没有那份原样落盘的 dumpsys，那条判词与这两档都**不许存在**。'));
+    console.log(amber('  本轮 --self-test 的 rc=0 只代表"已有档没退化"，**不代表 per-user 那条查过了**。'));
+    peruserState = '未做（缺 dumpsys-peruser.txt 实物）';
+  } else {
+    const text = fs.readFileSync(ev, 'utf8');
+    const fu = (text.match(/^###\s*前台用户[^：]*：\s*(\d+)\s*$/m) || [])[1];
+    const target = (text.match(/adb 目标：(\S+)/) || [])[1] || 'evidence-target';
+    const pkg = (text.match(/包名：(\S+)/) || [])[1] || 'com.musicbox.musicbox.agent';
+    if (!fu) { console.log(red(`实物里没写清前台用户（缺"### 前台用户…：<n>"那行）：${rel(ev)} —— 自测不猜用户号，判红`)); return 1; }
+    const kv = (out) => Object.fromEntries(out.trim().split('\n').filter(Boolean).map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)]; }));
+    const parsed = kv(sh([IDENTITY_SH, 'peruser', '-', fu], text).out);
+    console.log(`  实物：${rel(ev)}｜adb 目标=${target}｜包名=${pkg}｜前台 User=${fu}`);
+    console.log(`  解析实况：seen=${parsed.seen} fields=${parsed.fields} installed=${parsed.installed} notLaunched=${parsed.notLaunched} shape=${parsed.shape}`);
+    if (parsed.seen !== '1' || parsed.fields !== '1' || !['true', 'false'].includes(parsed.installed)) {
+      console.log(red(`V3 档一失效：这份实物里读不出前台 User ${fu} 的安装态（seen/fields/installed=${parsed.seen}/${parsed.fields}/${parsed.installed}）`));
+      console.log(red('  要么这份 dumpsys 里根本没有带 installed= 的 User 块，要么解析器吃不下这台（Android 版本）的形状 —— 判红，不许当"没这回事"')); return 1;
+    }
+    if (!['single-line', 'block'].includes(parsed.shape)) { console.log(red(`解析出的形状不认识：${parsed.shape}`)); return 1; }
+    console.log(green(`V3 档一过了：真实物被吃下（形状=${parsed.shape}，installed=${parsed.installed}）`));
+
+    // 档 8：把实物**改成"前台用户没装上"**的三种形态，判词必须红，且必须只打印处置命令
+    const userLineRe = new RegExp(`^(\\s*)User ${fu}:(.*)$`, 'm');
+    const hit = text.match(userLineRe);
+    // 两类变形分开跑：**红字回归**（把 installed 掰成 false / 整块删掉 ⇒ 必须红）与
+    // **形状回归**（同一批字段换一种排版 ⇒ 必须**仍然绿**且解析出的 shape 变成另一种、installed 一字不变）。
+    // 2026-12-02 被真实物咬出来的一件事：原来两类混在一个数组里一律要求"判红"，于是拿装成功之后的实物
+    // （installed=true）做"单行→块状"的形状变形时，判词是绿的 ⇒ 自测把自己的错期望当成了机检红。
+    // 形状那一类**本来就该绿**（它验的是"两种形状都吃得住"，不是"这台没装"）—— 期望写错就是假红，
+    // 而假红会让人开始无视红字，和假绿一样坏。
+    let mutations = [];
+    let shapeMutations = [];
+    if (hit && /installed=/.test(hit[0])) {
+      mutations.push(['把 installed 改成 false', (t) => t.replace(userLineRe, (mm, sp) => `${sp}User ${fu}: installed=false notLaunched=true`)]);
+      // 块状式（Android 13+ 的写法）：**由这份实物的同一批字节变形派生**，不是我手敲的字面串。
+      //   K90 现场是单行式；块状这一支必须同样咬得住，否则拿到 Android 13 的机器上就是假绿。
+      const fields = (hit[0].match(/(installed|notLaunched|stopped|dataDir)=[^ \t]*/g) || []).filter((x) => !/installed=false/.test(x));
+      const blockForm = `${hit[1]}User ${fu}:\n${hit[1]}  ${fields.join('\n' + hit[1] + '  ')}`;
+      shapeMutations.push(['单行式 → 块状式（同一批字段，Android 13+ 的写法）', (t) => t.replace(userLineRe, blockForm), 'block']);
+      mutations.push(['删掉整个 User 块', (t) => t.replace(userLineRe, '')]);
+    } else {
+      // 实物本来就是块状式：反手合成单行式，再演两种红
+      const blockRe = new RegExp(`^(\\s*)User ${fu}:[\\s]*$`, 'm');
+      const bh = text.match(blockRe);
+      if (!bh) { console.log(red(`这份实物两种形状都不像（既没有带字段的 User ${fu}: 单行，也没有孤行 User ${fu}:）—— 判红`)); return 1; }
+      const fields = (text.match(/(installed|notLaunched|stopped|dataDir)=[^ \t]*/g) || []);
+      shapeMutations.push(['块状式 → 单行式（同一批字段收进一行）', (t) => t.replace(blockRe, (mm, sp) => `${sp}User ${fu}: ${fields.join(' ')}`), 'single-line']);
+      mutations.push(['把 installed 改成 false', (t) => t.replace(/installed=true/g, 'installed=false')]);
+      mutations.push(['删掉整个 User 块', (t) => t.replace(new RegExp(`^\\s*User ${fu}:.*$`, 'gm'), '')]);
+    }
+    const judgeGreen0 = sh([IDENTITY_SH, 'peruser-judge', '-', fu, target, pkg, 'self-test'], text).rc === 0;
+    let redsFound = 0;
+    for (const [label, fn] of mutations) {
+      const mutated = fn(text);
+      const j = sh([IDENTITY_SH, 'peruser-judge', '-', fu, target, pkg, 'self-test'], mutated);
+      const printedCmd = `pm install-existing --user ${fu} ${pkg}`;
+      if (j.rc === 0) {
+        console.log(red(`V3 档二失效：把实物变形成「${label}」之后判词还是绿的 —— 这就是"三项全绿而前台跑不起来"的老盲区`)); return 1;
+      }
+      if (!j.out.includes(printedCmd)) { console.log(red(`「${label}」红了但没打出可复制的处置命令（要含：${printedCmd}）`)); return 1; }
+      if (!/绝不执行|只打印/.test(j.out)) { console.log(red(`「${label}」红了但没说破"只打印不执行"（状态归人改这条纪律必须在红字里）`)); return 1; }
+      console.log(green(`  变形「${label}」⇒ 判红，且打出了「只打印、绝不执行」的 ${printedCmd}`));
+      redsFound++;
+    }
+    // 形状回归：必须**绿**、必须换成另一种 shape、installed/notLaunched 必须与原件一字不变
+    let shapesFound = 0;
+    for (const [label, fn, wantShape] of shapeMutations) {
+      const mutated = fn(text);
+      const p2 = kv(sh([IDENTITY_SH, 'peruser', '-', fu], mutated).out);
+      const j2 = sh([IDENTITY_SH, 'peruser-judge', '-', fu, target, pkg, 'self-test'], mutated);
+      const okInstalled = p2.installed === parsed.installed && p2.notLaunched === parsed.notLaunched;
+      if (p2.shape !== wantShape) {
+        console.log(red(`形状回归失效：「${label}」解析成 shape=${p2.shape}，期望 ${wantShape} —— 只吃一种形状的解析器拿到另一种机型就是假绿`)); return 1;
+      }
+      if (!okInstalled) {
+        console.log(red(`形状回归失效：「${label}」换排版把字段读错了（installed ${parsed.installed}→${p2.installed} / notLaunched ${parsed.notLaunched}→${p2.notLaunched}）`)); return 1;
+      }
+      // 判词结论也必须与原件一致：原件绿 ⇒ 换排版还得绿；原件红 ⇒ 换排版还得红（不许换种写法就翻绿）
+      if ((j2.rc === 0) !== (judgeGreen0)) {
+        console.log(red(`形状回归失效：「${label}」换了个排版判词就翻了向（原件 ${judgeGreen0 ? '绿' : '红'} → 换形后 ${j2.rc === 0 ? '绿' : '红'}）—— 判词依赖排版，就是假绿的入口`)); return 1;
+      }
+      console.log(green(`  形状「${label}」⇒ shape=${p2.shape}，installed/notLaunched 一字不变（${p2.installed}/${p2.notLaunched}），判词不翻向`));
+      shapesFound++;
+    }
+    if (redsFound < 2) { console.log(red(`per-user 红字变形只跑了 ${redsFound} 种（要求 ≥2：installed=false 与 整块删除）—— 覆盖面不够，判红`)); return 1; }
+    if (shapesFound < 1) { console.log(red('per-user 形状变形一种都没跑（要求 ≥1：单行式 ↔ 块状式互换）—— 只吃过一种形状的解析器不算吃过两种')); return 1; }
+    peruserState = `已做（实物 ${rel(ev)}，前台 User ${fu}，原件形状 ${parsed.shape}、installed=${parsed.installed}；红字变形 ${redsFound} 种 + 形状互换 ${shapesFound} 种）`;
+  }
+  console.log(head('这份 --self-test rc=0 到底证明了什么 / 没证明什么'));
+  console.log(`  · 已证明：能力清单判定器的四类红 + 对照组、V1 身份同源性、V4 脏包拒装还在咬人。`);
+  console.log(`  · per-user 判档：${peruserState}`);
+  if (peruserState.startsWith('未做')) {
+    console.log(amber('  ⇒ 请注意：rc=0 **不等于** per-user 那条查过了 —— 那是"没查"，不是"查过是绿的"。'));
+  }
   return 0;
 }
 

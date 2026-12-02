@@ -139,8 +139,15 @@ if (files.length) {
     if (!(plain === 6 && cond === 1 && alt === 1)) {
       fail.push(`底部 tab 结构不对：固定字面量 ${plain} 个、三元分支 ${cond}/${alt} —— 应为 5 个槽位（4 个固定 + 第 4 槽位随灰度二选一），且不新增底部一级页（V35-㉕㉙）`);
     }
-    if (!/cocreateEnabledOf\(/.test(src) || !/AgentCocreatePage/.test(src)) {
-      fail.push('第 4 槽位没有随 createAgentMode 分叉（缺 cocreateEnabledOf / AgentCocreatePage）：灰度关时必须回到「人格」，不能写死');
+    if (!/kAgentSlotAlwaysVisible/.test(src) || !/AgentCocreatePage/.test(src)) {
+      fail.push('第 4 槽位没被具名拍板常量钉住（缺 kAgentSlotAlwaysVisible / AgentCocreatePage）：老板 2026-12-02 拍板「任何情况必须显示为智能体，固定的。别再扯什么离线」，这一格不许再随远端灰度/离线静默换回「人格」');
+    }
+    // 反向也要咬：这一格的**条件**若是灰度位，就是有人把拍板改回去了（历史上正是它让服务器上不去时
+    // 屏幕上整个没有智能体入口 —— 老板原话「什么傻逼版本，智能体都不带，你还是智能体任务线的」）。
+    if (/cocreateEnabledOf\(\s*rc\s*\)\s*\?\s*const NavigationDestination/.test(src)
+      || /cocreateEnabledOf\(\s*rc\s*\)\s*\?\s*const AgentCocreatePage/.test(src)
+      || /final\s+cocreate\s*=\s*cocreateEnabledOf/.test(src)) {
+      fail.push('第 4 槽位又回到 cocreateEnabledOf(rc) 分叉了：老板 2026-12-02 已拍板这一格恒为智能体，灰度位管不到它（要撤销拍板请走契约，别改代码）');
     }
     // 智能体那一格不许挂助手悬浮入口（2026-11-28 产品拍板，契约 v5.9.6）：
     // 那一格就是老大本人，底下再浮一个「助手」等于鼓动用户往下找小弟（与 v5.8.4 同向）。
@@ -151,8 +158,8 @@ if (files.length) {
         fail.push(`root_shell.dart:${i + 1} 无条件渲染 AssistantDock()：智能体那一格必须扣住助手入口（v5.9.6）`);
       }
     }
-    if (!/showAssistantDockAt\(RemoteConfig\? rc, int tab\)[\s\S]{0,120}cocreateEnabledOf\(rc\) && tab == 3/.test(src)) {
-      fail.push('showAssistantDockAt 判据不见了或没排除第 4 格：助手入口的去留又变回没人守着（v5.9.6）');
+    if (!/showAssistantDockAt\(RemoteConfig\? rc, int tab\)[\s\S]{0,160}(cocreateEnabledOf\(rc\)|kAgentSlotAlwaysVisible) && tab == 3/.test(src)) {
+      fail.push('showAssistantDockAt 判据不见了或没排除第 4 格：助手入口的去留又变回没人守着（v5.9.6；2026-12-02 起判据是 kAgentSlotAlwaysVisible && tab == 3）');
     }
     // 换人与入口必须同批：tab 顶替了人格，「我的」里就必须还有一条路进人格页，否则人格成孤儿页（D-8）
     if (fs.existsSync(ME)) {

@@ -167,7 +167,13 @@ class _AgentCocreatePageState extends ConsumerState<AgentCocreatePage> {
   }
 
   Widget _scaffold(BuildContext context, AgentUiState state, RemoteConfig? rc) {
-    final open = cocreateEnabledOf(rc) || widget.controller != null;
+    // 老板 2026-12-02 拍板：这一页**任何情况都渲染智能体本体**，固定的 —— 不许再拿「远端灰度位没命中 /
+    // 离线 / 配置没下来」当理由给一屏未开放占位：那一屏就是现场那句「什么傻逼版本，智能体都不带，
+    // 你还是智能体任务线的」的成因 —— 包里带着（capability 自证块 agentTier assembled/wired 均为真），
+    // 屏幕上看不见，而在用户那儿「看不见」就等于「没做」。
+    // `!open` 那一支与 [_closedHint] **故意留着不删**：它是这条拍板的反面证据，也是哪天拍板撤销时的落点。
+    // ignore: prefer_const_declarations  —— 同上：不折叠成死代码，`!open` / [_closedHint] 那一支留着当反面证据
+    final open = kAgentSlotAlwaysVisible;
     if (_lastEntryCount != state.entries.length) {
       _lastEntryCount = state.entries.length;
       WidgetsBinding.instance.addPostFrameCallback((_) {

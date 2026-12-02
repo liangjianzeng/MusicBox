@@ -347,8 +347,9 @@ void main() {
     expect(find.textContaining('已完成'), findsNothing);
   });
 
-  testWidgets('createAgentMode 关闭：伴创档位整档隐藏、残留 tier 回落、页面不假可用',
-      (tester) async {
+  testWidgets(
+      'createAgentMode 关闭：伴创档位整档隐藏、残留 tier 回落，'
+      '但第 4 格那一页仍必须渲染智能体本体（老板 2026-12-02 拍板）', (tester) async {
     // 档位数据驱动：伴创整档不出现，其余三档一字不变（create_layout_test 零回归）
     final off = CreationTiers.visible(cocreateEnabled: false);
     expect(off.map((e) => e.label).toList(), ['简约', '标准', '深度']);
@@ -372,15 +373,21 @@ void main() {
     expect(CreationTiers.resolveStoredTier(2, cocreateEnabled: false), 2);
     expect(cocreateEnabledOf(null), isFalse); // 配置没下来 = 关
 
-    // 真被挂上时也不许假可用：说清楚 + 给出路 + 不出现输入区
+    // 真被挂上时也不许假可用 —— 但"可用与否"这件事 2026-12-02 被老板重拍了：
+    // 「任何情况必须显示为智能体，固定的。别再扯什么离线」。以前这一屏在灰度未命中时给的是
+    // 「还没对你开放」+「回「创建」」占位，服务器上不去 / 手机连不上服务器时，屏幕上根本没有智能体
+    // —— 那就是老板那句「什么傻逼版本，智能体都不带，你还是智能体任务线的」的现场成因。
+    // 所以这一屏现在**必须**渲染智能体本体：输入区在、未开放占位不许出现。
+    // （档位可见性与 tier 兜底那一族**没变**，上面那十几行断言照旧咬人 —— 拍板只钉第 4 格的显示。）
     await _pump(
       tester,
       agentMode: false,
       widgetFor: (_) => const AgentCocreatePage(enableVoice: false),
     );
-    expect(find.text('还没对你开放'), findsOneWidget);
-    expect(find.textContaining('回「创建」'), findsOneWidget);
-    expect(find.byType(AgentComposer), findsNothing);
+    expect(find.text('还没对你开放'), findsNothing,
+        reason: '老板 2026-12-02 拍板：任何情况都显示智能体，不许给未开放占位');
+    expect(find.byType(AgentComposer), findsOneWidget,
+        reason: '这一屏必须真的能输入 —— 只显示个标题同样等于"智能体没带"');
   });
 
   testWidgets('语音发送落地：复用 AssistantVoiceButton，识别不了给出路',

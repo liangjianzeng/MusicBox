@@ -52,7 +52,14 @@ def mbVersionName = "${mbGitShort ?: 'unknown'}-${mbBuildStamp}"
 // release/别人的包判成降级装不进去（A2 ② 的老规矩），抬高这件事只允许发生在我们这条线的入口里。
 def mbEnvVersionName = { ->
     def v = System.getenv('MB_BUILD_ID')
-    (v != null && (v ==~ /[0-9a-fA-F]{7,40}-\d{12}/ || v ==~ /unknown-\d{12}/)) ? v : null
+    // 两种形状都收（**这里是认账，不是算法** —— 算法唯一在 scripts/mb_apk_identity.sh）：
+    //   · V1 新形状（2026-12-02 起，唯一入口现在只发这一种）：`<git7>[-dirty]·<lineId>`，例 `8098209·agent`
+    //     —— **身份里没有时钟**；号也从台账派生（MB_VERSION_CODE），不再等于 epoch 分钟。
+    //   · legacy 形状（2026-12-02 之前那批 `<git>-<12 位分钟戳>`）：继续收，旧产物/别的线按老形状编时不受影响。
+    // 仍然**不认**任何其它形状：手写的、带空格的、把时间戳塞进身份的（`8098209-202612021639` 这种老样子在
+    // 新算法下就是违约），一律忽略并警告，绝不让它静默变成包体上的身份。
+    def v1 = /([0-9a-fA-F]{7,40}|unknown)(-dirty)?·[A-Za-z0-9][A-Za-z0-9._-]{0,31}/
+    (v != null && (v ==~ /[0-9a-fA-F]{7,40}-\d{12}/ || v ==~ /unknown-\d{12}/ || v ==~ v1)) ? v : null
 }()
 def mbEnvVersionCode = { ->
     def v = System.getenv('MB_VERSION_CODE')
@@ -63,7 +70,7 @@ def mbEnvVersionCode = { ->
 }()
 if (mbEnvVersionName != null) mbVersionName = mbEnvVersionName
 if (System.getenv('MB_BUILD_ID') != null && mbEnvVersionName == null) {
-    logger.warn("[musicbox] MB_BUILD_ID='${System.getenv('MB_BUILD_ID')}' 不合身份形状（<git短哈希|unknown>-<12 位分钟戳>），忽略它并用现算的值 ${mbVersionName}")
+    logger.warn("[musicbox] MB_BUILD_ID='${System.getenv('MB_BUILD_ID')}' 不合任何一种身份形状（新：<git短哈希|unknown>[-dirty]·<lineId>；legacy：<git短哈希|unknown>-<12 位分钟戳>），忽略它并用现算的值 ${mbVersionName}")
 }
 
 android {
