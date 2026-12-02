@@ -611,7 +611,8 @@ class AgentRunner {
       //
       // 三条边界（判词 `test/agent_unknown_tool_trace_test.dart` 逐条钉住）：
       //  · **只进这一条通道**：`agentStreamTrace` 的去向是 `print('[MB-STREAM] …')` + debug 包里
-      //    那份 `cache/mb_stream.log`（`agent_bootstrap.dart:_installStreamTraceSink`）。屏上那句
+      //    那份 `code_cache/mb_stream.log`（`agent_bootstrap.dart:_installStreamTraceSink`；取值是
+      //    `run-as <包名> cat code_cache/mb_stream.log`，照 `cache/` 取会拿到假阴性）。屏上那句
       //    人话由防腐层写死（`agent_bootstrap.dart` 的 `AgentToolDeprecated` 那一档 →
       //    `这条路现在走不通`），本文件一个字都没往它身上加；也不许在这儿写正则删模型的话。
       //  · **可归因**：带得上 回合号 / 步号 / 第几次点名 / 模型自己那条调用的 id —— 同一次 run 里
@@ -754,21 +755,42 @@ class AgentRunner {
           : '${tool.activityLabel}，有一步少做了点什么，这一趟先按现有信息继续。');
     }
 
-    // 技能装载留痕：台账变了 = 首次装载；没变 = 同会话去重命中。
+    // 技能装载留痕：这一趟的**两份事实**都只认工具自己交出来的那一份（见下面那段注释）。
     if (!result.isError && tool.name == loadSkillToolName) {
       final ledger = skillLedger;
       if (ledger != null) {
         final now = ledger.loadedIn(scopeKey);
-        final deduped = now.length == skillsBefore;
         final skillName = decoded.args?['name']?.toString() ?? '';
         if (skillName.isNotEmpty && !loadedSkills.contains(skillName)) {
           loadedSkills.add(skillName);
         }
-        // 「这一趟到底为这份手册出过网没有」由**工具**在 `ToolResult.data['remote']` 里带上来
-        // （`tools/load_skill_tool.dart` 从 `SkillProvider.skillTextOutcome` 的三个分支里得出的
-        // 事实）。界面右侧那几个字只认这一个凭据 —— 这里与界面上都不许按名字反推：
-        // 内置点名表管的是"卡上念哪个中文名"，与"这一趟出不出过网"是两件事。
-        final remoteFetched = result.data?['remote'] == true;
+        // ── 卡面 / 屏上「（第 N 份）」/ 右侧状态字：三处必须同源 ────────────────────────────
+        // 工具在 `ToolResult.data` 里写了两件它**自己知道**的事实：`deduped`（这一趟是不是只回了
+        // 一行摘要、一个字节都没新取 —— `tools/load_skill_tool.dart:124` 去重那一支）与
+        // `remote`（这一趟到底为这份手册出过网没有 —— `:151` 成功那一支，值来自
+        // `SkillProvider.skillTextOutcome` 三个分支里唯一真打了 GET 的那一支）。
+        //
+        // 右侧那几个字从 2026-12-02 起就只认 `remote`（`engine/agent_offline_copy.dart` 的
+        // `agentManualStepTruth`，判词在 `test/agent_manual_card_status_truth_test.dart`）；
+        // 卡面与份数却还在按台账**长度**猜（`now.length == skillsBefore`）。两份事实一个信工具、
+        // 一个信猜测，同一趟就自己打自己：真机 K40 量到过一张「翻出一份服务端给的做法
+        // **（第 2 份）**」+ 右侧灰点**无状态字**的卡 —— 卡面与份数说"这一趟真取到了一份新手册"，
+        // 状态字说"这一趟一个字没出网"，而它俩说的正是同一趟。判词
+        // `test/agent_manual_facts_single_source_test.dart`。
+        final facts = result.data;
+        final toolDeduped = facts?['deduped'] is bool ? facts!['deduped'] as bool : null;
+        final toolRemote = facts?['remote'] is bool ? facts!['remote'] as bool : null;
+        // 长度那份**降级成兜底**：只有工具没交事实时（不是这个装配、工具是别的版本、或压根没填
+        // `data`）才回头猜一次。猜可以，但**不许无声** —— 无声的猜测与真凭据在日志里长得一样，
+        // 排障的人只会看到一张"已翻过"的卡，没人知道那是推断出来的。所以兜底必须在这儿念出来
+        // （只进 `[MB-STREAM]`，永不上屏：屏上那条通道由防腐层写死，§11.5）。
+        final deduped = toolDeduped ?? now.length == skillsBefore;
+        final remoteFetched = toolRemote ?? false;
+        if (toolDeduped == null || toolRemote == null) {
+          agentStreamTrace('手册留痕兜底：$skillName 这一趟工具没交 deduped/remote'
+              '（deduped=${toolDeduped != null} remote=${toolRemote != null}），'
+              '按台账长度 $skillsBefore→${now.length} 推断 deduped=$deduped');
+        }
         _emit(AgentSkillLoaded(
             skillName: skillName.isEmpty ? tool.name : skillName,
             deduped: deduped,

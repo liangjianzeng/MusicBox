@@ -147,13 +147,33 @@ bool get _debugMode {
   return d;
 }
 
+/// 引擎流式留痕那份盘的**文件名**（唯一真源：落盘那一行、下面注释里的取值命令、以及
+/// `test/agent_stream_trace_sink_test.dart` 那条路径判词都从这里取 —— 判词当场比对，
+/// 改了哪一头都会红，别再让注释与代码各说一套）。
+const String kMbStreamTraceLogFileName = 'mb_stream.log';
+
+/// 这份盘在应用私有目录里的**相对路径**（`run-as` 取它就是写这个相对路径）。
+///
+/// ⚠️ **别按 `Directory.systemTemp` 的字面去猜 `cache/`**：Flutter 引擎把 `TMPDIR` 指到了应用的
+/// `code_cache/`，所以下面那行 `Directory.systemTemp.path` 在 Android 上落的是
+/// `/data/user/0/<包名>/code_cache`。2026-12-02 在 K40（`8b1e8747`）实测：
+/// `run-as <包名> cat cache/mb_stream.log` 得到 `No such file or directory`，
+/// `cat code_cache/mb_stream.log` 才读得出来 —— 旧注释写的正是前者，照它执行就得到一次
+/// **假阴性**（"端上什么都没留"），差点把一条真缺陷判成端侧无责。
+const String kMbStreamTraceLogAndroidRelPath = 'code_cache/$kMbStreamTraceLogFileName';
+
 /// 把引擎的流式留痕**额外**落一份盘（只在 debug + Android 生效）。
 ///
 /// 为什么要有这个：这次真机 P0 最难的地方不是 bug 本身，是**端上什么话都留不下**。
-/// 老板这两台小米都把 MIUI 的「启用日志」关着 —— 实测 `adb logcat -d -b all | grep flutter`
-/// 是 **0 行**，`print` 与 `developer.log`  alike 全部进不了 logcat。于是「客户端到底抛了什么」
-/// 只能靠人对着屏幕猜。debug 包把同一份留痕追加进应用自己的缓存目录，取值一行命令：
-/// `adb -s <目标> exec-out run-as <包名> cat cache/mb_stream.log`。
+/// 老板这两台小米都把 MIUI 的「启用日志」关着 —— 2026-12-02 在 K40 实测过两档，两句不是一回事，
+/// 别再混着写（旧注释把第一句写成了"什么都读不到"，害得排障的人以为端上没留痕）：
+///  · 按 tag 取 —— `adb logcat -d -s flutter` 是 **0 条**：`I/flutter` 那一整路被 MIUI 掐了，
+///    `print` 与 `developer.log` 都进不了这个 tag；
+///  · 全 buffer 捞 —— `adb logcat -d -b all | grep MB-STREAM` 当时捞到 **4 条**：它不是走
+///    `I/flutter` 那个 tag 的，能救急，但 buffer 会被冲掉，**不保靠**，别当唯一取法。
+///
+/// 于是稳定取法只有这份盘（路径就是上面那个常量，两边由判词钉死，不许各说一套）：
+/// `adb -s <目标> exec-out run-as <包名> cat code_cache/mb_stream.log`
 ///
 /// release 包里这一整段被编译期裁掉（`kDebugMode` 是常量），线上不落盘、不新增 IO。
 void _installStreamTraceSink() {
@@ -161,7 +181,7 @@ void _installStreamTraceSink() {
   if (_traceSinkInstalled) return;
   _traceSinkInstalled = true;
   try {
-    final file = File('${Directory.systemTemp.path}/mb_stream.log');
+    final file = File('${Directory.systemTemp.path}/$kMbStreamTraceLogFileName');
     final outer = agentStreamTrace;
     agentStreamTrace = (msg) {
       outer(msg);

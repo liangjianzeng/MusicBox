@@ -6,7 +6,8 @@
 //
 // 这一轮只许做一件事：**加一行 trace 把那个名字念出来**，走仓库既有的 `agentStreamTrace(...)`
 // 那条通道（`engine/agent_transport.dart:50`，默认 `print('[MB-STREAM] …')`，宿主再接一份到
-// `cache/mb_stream.log`）。四条边界一起钉住：
+// `code_cache/mb_stream.log`；取值命令的字面与路径判词见
+// `test/agent_stream_trace_sink_test.dart`）。四条边界一起钉住：
 //  ① 真装配里喂一个不在册的工具名 ⇒ trace 里出现那个名字；**屏上出现的字符串集合里不许有它**
 //     （§11.5 屏上零内部名是刚定的规矩，`agentHuman` 的禁词表一个字没动 —— 也不许靠它洗，
 //      那条通道压根就不该把这个名字递给屏幕）。
