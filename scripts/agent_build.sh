@@ -510,6 +510,29 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
   local state; state="$("$ADB_BIN" -s "$target" get-state 2>&1 | tr -d '\r')" || true
   [ "$state" = "device" ] || die "设备 $target 不在可装状态（get-state=$state）。先亮屏解锁/确认 adb 目标（网络机是 IP:5555，USB 是序列号，型号名不能当 -s 参数）" 1
 
+  # ── 装包前只读探测（2026-12-02）：先问"这台将连的服务端通不通"，再谈装包 ──────────────
+  # 三条纪律，都是今天学来的：
+  #   · **站在设备上打**（走 $ADB_BIN，绝不用本机 curl 冒充 —— 今天本机 /healthz 拿到 200，K90 屏幕上还挂着红横幅）；
+  #   · 不可达**只打红字、不阻断装包**：装包与连通是两件事，混成一个 = 把两个病当一个治；
+  #   · 红字必须逐字给三样：探测到的基址、设备侧失败原文、以及"这不是装包失败，是这台连不上服务端"。
+  # 判据与探测实现都在唯一真源 mb_apk_identity.sh（`bash scripts/mb_apk_identity.sh probe <目标>` 可单独自查）。
+  local bu="" purl="" psrc="" probe_out="" probe_rc=0
+  bu="$(mb_device_base_url "$ADB_BIN" "$target" "$EXPECTED_PACKAGE" "$ROOT/src/app/lib/core/config.dart" 2>/dev/null)" || bu=""
+  if [ -n "$bu" ]; then
+    purl="${bu%%|*}"; psrc="${bu#*|}"
+    log "· 装包前只读探测（设备侧实测，不用本机 curl 冒充）：$purl（来源：$psrc）"
+    probe_out="$(mb_device_http_probe "$ADB_BIN" "$target" "$purl" 2>&1)"; probe_rc=$?
+    printf '%s\n' "$probe_out" | sed 's/^/    /'
+    if [ "$probe_rc" != 0 ]; then
+      printf '⚠ 装包前的连通性探测没通过（**不影响装包，装包照做** —— 这是两件事）：\n' >&2
+      printf '    ① 探测到的基址：%s（来源：%s）\n' "$purl" "$psrc" >&2
+      printf '    ② 设备侧的失败原文：%s\n' "$(printf '%s' "$probe_out" | tr '\n' ' ')" >&2
+      printf '    ③ **这不是装包失败，是这台连不上服务端** —— 先确认服务端在不在（%s/healthz），别去怀疑这颗包。\n' "$purl" >&2
+    fi
+  else
+    printf '⚠ 装包前探测**未做**：读不出这台要连的基址（shared_prefs 里没有 flutter.cfg_base_url，打包默认也读不出）—— **没测**不等于通。\n' >&2
+  fi
+
   # ── 取证先于动作（V3 的死规矩）：装之前就把设备侧原始回读**原样重定向**落盘 ──────────
   # 这份实物同时是"那条判词允许存在"的前提与 `--self-test` per-user 档的喂食源。
   # 没有它 ⇒ 那条判词与那两档都不许存在，汇报里必须明写「per-user 判档：未做（缺 dumpsys-peruser.txt 实物）」。

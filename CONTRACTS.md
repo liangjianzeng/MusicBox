@@ -1348,3 +1348,17 @@ v5.9.1～v5.9.5 把 UI 的账本拆了，真机 K90 上模型仍在回复里说�
 | 判据只此一份 | 两个装包入口（build / verify）共用同一份谓词；node 机检也调它，**不许在机检里另抄一份判据**（今天一个身份形状抄三份就漏过一回，判据抄两份同理）。 |
 | 验收段（机检怎么算过） | `node scripts/verify_capability_manifest.mjs --self-test` 的「自检（V4 补）」档，五个 fixture 全部**当场跑唯一真源**：干净身份 + 指纹相等 ⇒ 豁免且打「V4 豁免」；身份带 `-dirty` / 指纹不等 / HEAD 变了 / sidecar 没有 `buildInputFingerprint` / 身份缺 `·lineId` ⇒ **五种都必须 rc≠0 且红字点名原因**；豁免输出里出现【申报】⇒ 红。<br>`node scripts/verify_build_entry.mjs --self-test` 再补两记变异：把入口里的豁免钉死 ⇒ 与 HEAD 逐字相同的干净包必须被 `✗ V4 拒装`（实测 `rc=2`）；同一变异体 + `MB_ALLOW_DIRTY=1` ⇒ 日志**必须**冒出【申报】而屏上身份不带 `-dirty`（这条证明"说谎的申报"**能被机检看见**，不是靠人肉盯）。 |
 | 实测（今天，2026-12-02） | 装对时绿：`4f350d2·agent` 那颗在"脏的是脚本"的工作区里被豁免放行、日志打「V4 说明…没有一个进这颗包」、无【申报】。装反时红：给 `src/app/lib/features/creation/tier_config.dart` 追加一行注释 ⇒ 指纹从 `57831fbb…` 变 `eb8532f8…` ⇒ 豁免不触发 ⇒ `✗ V4 拒装` `rc=2`（改完已复原，`git status --porcelain src/app/lib` 为空）。 |
+
+## 判连通只能站在设备上打（2026-12-03 补，lead 拍板：装包前加只读探测；append-only）
+
+> 第三个"看起来成功了"：老板在验收机上看到红横幅「连不上服务器 http://100.81.83.59:7900」，而我拿的证据是
+> **开发机上** `curl 100.81.83.59:7900/healthz` 返回 200。本机通 ≠ 设备通（设备走自己的网卡/DNS/VPN，服务端也可能只绑了回环）。
+> 更糟的是"连不通"与"装包失败"被混成一件事：要么装完包才发现连不通，要么把服务端的问题写成包的问题。
+
+| 条款 | 内容 |
+| --- | --- |
+| 探测必须从设备上发 | 装包入口在 `--install` **之前**做一次**只读**探测：先从设备上取它真正要连的基址（`run-as <包> cat shared_prefs/FlutterSharedPreferences.xml` 里的 `flutter.cfg_base_url`；没有 ⇒ 回退打包默认 `config.dart` 的 `MUSICBOX_BASE_URL` `defaultValue`，并**写明来源**），再 **`adb -s <目标> shell curl …`（其次 `nc`）真打一次**。实现里**不许出现任何一条不挂在 `adb -s <目标> shell` 上的 curl** —— 本机 curl 冒充设备侧 = 违约。基址是 origin 时补 `/healthz`（服务端根路径没路由，直接打 origin 会拿 404，今天中招一次）。 |
+| 不通只打红字，不阻断装包 | 装包与连通是**两件事**：探测不可达 ⇒ 装包照做（`rc` 仍为 0），红字必须逐字给三样 —— **① 探测到的基址（含来源）② 设备侧的失败原文（`000`/`Connection refused`/`timeout`/DNS）③「这不是装包失败，是这台连不上服务端」**。反过来也不许：把服务端的问题写成"装包失败"，就是把两个病混成一个。 |
+| 没测 ≠ 通 | 设备上既没有 `curl` 也没有 `nc` ⇒ 必须明写「**没测**」并给原因，**不许**拿本机 curl 顶这一格，也不许留空。`mb_versions.sh devices` 的「基址可达性」列同理：**不许留空、不许写「未知/待定」**，只能落在「通 / 服务端不可达（设备侧实测）/ 未测（原因）」三档之一。 |
+| 判据只此一份 | `mb_device_base_url` / `mb_device_http_probe` 只有一个实现（`scripts/mb_apk_identity.sh`，CLI 自查：`bash scripts/mb_apk_identity.sh probe <adb目标> [包名]`），装包入口、`mb_versions.sh devices`、node 机检都调它，**不许各抄一份**。 |
+| 验收段（机检怎么算过） | `node scripts/verify_build_entry.mjs --self-test` 的判据 D：① 静态扫探测实现，任何带 flag 的 `curl` 调用没挂在 `adb … shell` 上 ⇒ 红；② 假 adb（`MB_ADB=scripts/mb_stub_adb.sh`）跑正向 ⇒ stub 调用日志里必须看得见 `curl -sS`，且入口打出「设备侧实测 http_code=2xx」；③ `STUB_PROBE=fail` ⇒ **rc 必须仍为 0**（装包没被网络绑死）且红字三样齐、五件套回读仍走完；④ `STUB_NOTOOLS=1` ⇒ 必须写「没测」且不许冒 200；⑤ `STUB_PREFS=<非默认端口>` ⇒ 探测必须跟着设备上存过的那颗打，不许拿打包默认糊。**变异 3 自证**：把入口里那段探测整段摘掉 ⇒ 红字三样必须全部消失（消失不了说明那三样是别处顺手打的，D 抓不住"探测没做"）。`scripts/mb_versions.sh --self-test` 档5 再把三档判词钉死（留空 / 写「未知」即红）。 |

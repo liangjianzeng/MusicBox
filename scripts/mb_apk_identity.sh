@@ -413,6 +413,64 @@ mb_build_input_fingerprint_hex() { mb_build_input_fingerprint | sha256sum | awk 
 # 工作区变脏 ⇒ 老判据把这颗与 HEAD 逐字相同的干净包也拦在机外；而人为了装机去用 MB_ALLOW_DIRTY=1，
 # 就得到一条**说谎的【申报】**（屏幕上不带 -dirty，日志却说"装的是脏包"）。判据得钉在**要装的那颗包**上。
 # 这不是逃生口：MB_ALLOW_DIRTY 原样留着（那条才是"我知道是脏包还要装"，照旧打【申报】）。
+# ── 设备侧基址与连通性（**只读**；2026-12-02 老板在验收机上看到红横幅，我们却拿"本机 curl 200"当证据）──
+# 死规矩：**判连通只能站在设备上打**。本机 127.0.0.1 通、开发机能打 200，都不代表那台手机连得上
+# ——今天就是这么被自己骗过去的（我在开发机上 curl /healthz 拿到 200，K90 屏幕上还挂着红横幅）。
+# 所以这三个函数全程走传进来的 adb 可执行（机检把它指到 scripts/mb_stub_adb.sh 上跑，真机一字节不碰）。
+mb_packaged_default_base_url() {  # <config.dart 路径> → stdout 打包默认基址（dart-define 的 defaultValue）
+  local f="${1:-}"
+  [ -r "$f" ] || return 1
+  sed -n "s/.*defaultValue:[[:space:]]*'[^']*'/&/p" "$f" | sed -n "s/.*'\\([^']*\\)'.*/\\1/p" | grep -E '^https?://' | head -1
+}
+
+mb_device_base_url() {  # <adb 可执行> <目标> <包名> <config.dart 路径> → stdout "<基址>|<来源>"；读不出返回 1
+  local adb_bin="$1" target="$2" pkg="$3" cfg="${4:-}"
+  local k="flutter.cfg_base_url" xml="" got="" dflt=""
+  xml="$("$adb_bin" -s "$target" shell "run-as $pkg cat shared_prefs/FlutterSharedPreferences.xml" 2>/dev/null < /dev/null | tr -d '\r')" || xml=""
+  # 两段式剥值，不用一条贪婪 sed：贪婪 \(.*\)</string> 实测会把尾巴 </map> 一起吞进来（第一次跑就中招）
+  got="$(printf '%s' "$xml" | sed -n "s|.*name=\"$k\"[^>]*>||p" | head -1 | sed 's|</string>.*||')"
+  if [ -n "$got" ]; then printf '%s|设备内「服务器设置」存的（shared_prefs %s）\n' "$got" "$k"; return 0; fi
+  dflt="$(mb_packaged_default_base_url "$cfg")" || dflt=""
+  if [ -n "$dflt" ]; then printf '%s|打包默认（设备上没存过自定义基址）\n' "$dflt"; return 0; fi
+  return 1
+}
+
+# 设备侧真打一次。返回：0=通；1=不通（打印**设备侧的失败原文**）；2=设备侧没有探测工具（=**没测**，不是通）。
+# 只用设备上的 curl，其次 nc；**绝不在本机 curl 一下冒充设备侧** —— 那是今天犯过的错。
+mb_device_http_probe() {  # <adb 可执行> <目标> <url> → 见上
+  local adb_bin="$1" target="$2" url="$3" out="" code="" host="" port="" path=""
+  printf '%s' "$url" | grep -qE '^https?://' || return 1
+  # 基址是 **origin**（不带路径）时补上健康检查路径：服务端根路径没有路由，直接打 origin 会拿 404 ——
+  # 今天第一次跑就被 404 骗了一次（差点把"服务端活着"判成"连不上"）。带路径的（如 /v1/app/config）照原样打。
+  case "$url" in
+    *://*/*) : ;;                       # 已经带路径，照原样
+    *) url="${url%/}/healthz" ;;
+  esac
+  out="$("$adb_bin" -s "$target" shell "command -v curl || command -v nc" 2>/dev/null < /dev/null | tr -d '\r' | head -1)" || out=""
+  if printf '%s' "$out" | grep -q 'curl'; then
+    out="$("$adb_bin" -s "$target" shell "curl -sS -m 8 -o /dev/null -w 'http_code=%{http_code} time=%{time_total}' '$url' 2>&1" < /dev/null | tr -d '\r')"
+    code="$(printf '%s' "$out" | sed -n 's/.*http_code=\([0-9]*\).*/\1/p')"
+    if printf '%s' "$code" | grep -qE '^(2|3)[0-9][0-9]$'; then
+      printf '设备侧实测 %s\n' "$out"; return 0
+    fi
+    printf '设备侧实测失败：%s\n' "${out:-（设备侧 curl 一个字节都没回）}"
+    return 1
+  fi
+  if printf '%s' "$out" | grep -q 'nc'; then
+    host="$(printf '%s' "$url" | sed -n 's|^https\?://\([^:/]*\).*|\1|p')"
+    port="$(printf '%s' "$url" | sed -n 's|^https\?://[^:/]*:\([0-9]*\).*|\1|p')"; [ -n "$port" ] || port=80
+    path="$(printf '%s' "$url" | sed -n 's|^https\?://[^/]*\(/.*\)$|\1|p')"; [ -n "$path" ] || path=/healthz
+    out="$("$adb_bin" -s "$target" shell "printf 'GET ${path} HTTP/1.0\r\nHost: ${host}\r\n\r\n' | nc -w 3 ${host} ${port} | head -1" < /dev/null | tr -d '\r')"
+    if printf '%s' "$out" | grep -qE 'HTTP/[0-9.]+ (2|3)[0-9][0-9]'; then
+      printf '设备侧实测（nc）%s\n' "$out"; return 0
+    fi
+    printf '设备侧实测失败（nc）：%s\n' "${out:-（设备侧 nc 一个字节都没回）}"
+    return 1
+  fi
+  printf '设备侧没有 curl 也没有 nc —— 连通性**没测**（不是通，是没测），不许拿本机 curl 顶这一格\n'
+  return 2
+}
+
 mb_v4_artifact_is_clean() {  # <apk> <期望的干净身份> <本轮构建输入指纹> → 0=豁免
   local apk="${1:-}" want="${2:-}" fp="${3:-}" sc_vn sc_fp
   [ -n "$want" ] && [ -n "$fp" ] || return 1
@@ -1111,6 +1169,20 @@ mb_cli() {
     install-allowed)  # V4 脏包闸门（给自测/别人自查用）：<versionName> [dirty 条数]
       mb_assert_install_allowed "${1:?}" "${2:-0}"
       ;;
+      probe)         # 设备侧连通性只读探测（装包入口前置检查 / mb_versions.sh devices / 机检都用它）：<adb目标> [包名] [config.dart]
+        local tgt="${1:?用法: mb_apk_identity.sh probe <adb目标> [包名] [config.dart]}"
+        local pk="${2:-com.musicbox.musicbox.agent}"
+        local cfg="${3:-${MB_PROJECT_ROOT:-$PWD}/src/app/lib/core/config.dart}"
+        local bu url rc
+        bu="$(mb_device_base_url "${MB_ADB:-adb}" "$tgt" "$pk" "$cfg")" || { echo "✗ 读不出这台要连的基址（shared_prefs 里没有 flutter.cfg_base_url，config.dart 也读不出默认值）"; return 1; }
+        url="${bu%%|*}"; src="${bu#*|}"
+        echo "基址       : $url（来源：$src）"
+        mb_device_http_probe "${MB_ADB:-adb}" "$tgt" "$url"; rc=$?
+        [ "$rc" = 0 ] && echo "判定       : 这台**连得上**它要连的服务端"
+        [ "$rc" = 1 ] && echo "判定       : **这不是装包失败，是这台连不上服务端**（$url）"
+        [ "$rc" = 2 ] && echo "判定       : 连通性**未测**（设备侧没有 http 工具）—— 别当「通」，也别当「不通」"
+        return $rc
+        ;;
       v4-exempt)     # V4 "脏的是谁"（只读，给 node 自测/别人自查用）：<apk> <期望的干净身份> <本轮指纹>
         if mb_v4_artifact_is_clean "${1:-}" "${2:-}" "${3:-}"; then
           echo "V4 豁免：要装的这颗（$2）身份干净，且 sidecar 构建输入指纹与本轮现算逐字相等 ⇒ 工作区脏掉的文件没进这颗包"

@@ -16,6 +16,10 @@
 #   STUB_APK     pull 时拷回本地的真 apk（让"pm path→pull→sha256/cmp 逐字相等"那件能真过）
 #   STUB_STALE=1 install 后**故意不变**（模拟"PackageManager 把 -r 跳过了却照样回 Success"）
 #   STUB_PKG     包名（默认 com.musicbox.musicbox.agent）
+#   —— 以下三个管"装包前只读探测"（2026-12-02，判连通必须站在设备上打）——
+#   STUB_PREFS     非空 = 设备内「服务器设置」存过这个基址；空 = 没存过（入口该回退打包默认）
+#   STUB_PROBE     ok(默认)=设备侧 200 ｜ fail=Connection refused + http_code=000 ｜ 404=根路径没路由
+#   STUB_NOTOOLS=1 设备上既没 curl 也没 nc ⇒ 探测**未做**（判据不许把"没测"当"通"，也不许本机 curl 顶格）
 # 纪律：本脚本不碰任何真设备、不碰网络、不删文件；它写的只有 $STUB_LOG / $STUB_STATE 两个由调用方指定的文件。
 # ================================================================================
 set -uo pipefail
@@ -45,6 +49,22 @@ case "$sub" in
     case "$rest" in
       *"am get-current-user"*)   echo "0" ;;
       *"dumpsys activity users"*) echo "  mCurrentUser=0" ;;
+      # 装包前只读探测的三件套（2026-12-02）：读设备上存的基址 + 设备上有什么 http 工具 + 设备侧真打一次
+      *"run-as "*shared_prefs*)
+        # 设备内「服务器设置」存过基址才有这个 key；STUB_PREFS 空 = 没存过 ⇒ 入口该回退到打包默认
+        [ -n "${STUB_PREFS:-}" ] && printf '<map><string name="flutter.cfg_base_url">%s</string></map>\n' "$STUB_PREFS"
+        ;;
+      *"command -v curl"*|*"command -v nc"*)
+        [ "${STUB_NOTOOLS:-0}" = "1" ] || echo "/system/bin/curl"
+        ;;
+      *"curl -sS "*)
+        # STUB_PROBE：ok=200（默认）｜fail=连不上（Connection refused + http_code=000）｜404=根路径没路由
+        case "${STUB_PROBE:-ok}" in
+          fail) printf 'curl: (7) Failed to connect to 100.81.83.59 port 7900 after 4 ms: Connection refused\nhttp_code=000 time=0.004909\n' ;;
+          404)  printf 'http_code=404 time=0.082751\n' ;;
+          *)    printf 'http_code=200 time=0.046424\n' ;;
+        esac
+        ;;
       *"mCurrentFocus"*)         printf '  mCurrentFocus=Window{stub u0 %s/%s.MainActivity}\n' "$STUB_PKG" "$STUB_PKG" ;;
       *"pm list packages"*)      printf 'package:%s\n' "$STUB_PKG" ;;
       *"pm path"*)               printf 'package:/data/app/~~stub/%s-stub==/base.apk\n' "$STUB_PKG" ;;

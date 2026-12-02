@@ -25,6 +25,7 @@
 set -uo pipefail
 
 MBV_SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MBV_SELF="$MBV_SELF_DIR/$(basename "${BASH_SOURCE[0]}")"   # 本脚本自己（--self-test 里要 env 起一份子进程跑真 CLI 路径）
 MBV_ROOT="$(cd -- "$MBV_SELF_DIR/.." && pwd)"
 # shellcheck source=./mb_apk_identity.sh
 . "$MBV_SELF_DIR/mb_apk_identity.sh" || { echo "✗ 载不入唯一真源 mb_apk_identity.sh" >&2; exit 3; }
@@ -263,6 +264,22 @@ cmd_devices() {  # [adb目标…]
     fu="?"
     if mb_foreground_users "$ADB_BIN" "$t" < /dev/null; then fu="${MB_FU_PRIMARY:-?}"; else fu="${MB_FU_PRIMARY:-?}（两路不一致：${MB_FU_SECONDARY_RAW:-读不出}）"; fi
     printf '    前台用户 %s\n' "$fu"
+    # 「它要连的基址可达性（**设备侧实测**）」—— 2026-12-02 学来的：老板在验收机上看到红横幅，
+    # 我们却在开发机上 curl 到 200 就当"服务端是好的"。这一列只许站在设备上打，而且**不许留空、不许写"未知"**：
+    # 通 ⇒ 打 http_code；不通 ⇒ 打「服务端不可达（设备侧实测）」+ 设备侧原文；设备上没有 http 工具 ⇒ 打「未测」并写明为什么。
+    local bu2 purl2 psrc2 prov2 prc2
+    bu2="$(mb_device_base_url "$ADB_BIN" "$t" "${MBV_ENTRY_PKG:-com.musicbox.musicbox.agent}" "$MBV_ROOT/src/app/lib/core/config.dart" 2>/dev/null)" || bu2=""
+    if [ -z "$bu2" ]; then
+      printf '    基址可达性   **读不出基址**（shared_prefs 里没有 flutter.cfg_base_url，打包默认也读不出）—— 这是**没测**，不是通\n'
+    else
+      purl2="${bu2%%|*}"; psrc2="${bu2#*|}"
+      prov2="$(mb_device_http_probe "$ADB_BIN" "$t" "$purl2" 2>&1)"; prc2=$?
+      case "$prc2" in
+        0) printf '    基址可达性   **通**（设备侧实测）｜%s｜基址 %s（来源：%s）\n' "$prov2" "$purl2" "$psrc2" ;;
+        1) printf '    基址可达性   **服务端不可达（设备侧实测）**｜基址 %s（来源：%s）｜设备侧原文：%s\n' "$purl2" "$psrc2" "$(printf '%s' "$prov2" | tr '\n' ' ')" ;;
+        *) printf '    基址可达性   **未测**（设备侧没有 curl 也没有 nc —— 不是通，也不是不通）｜基址 %s（来源：%s）\n' "$purl2" "$psrc2" ;;
+      esac
+    fi
     pkgs="$("$ADB_BIN" -s "$t" shell pm list packages 2>/dev/null < /dev/null | tr -d '\r' | sed -n 's/^package://p' | grep -E '^com\.musicbox' | sort)"
     [ -n "$pkgs" ] || { printf '    （这台机上没有任何 com.musicbox* 包）\n'; continue; }
     while IFS= read -r pkg; do
@@ -413,8 +430,37 @@ cmd_selftest() {
     mbv_ok "install-existing 只经唯一真源打印（本工具从不执行它）"
   fi
 
+  mbv_head "self-test 档5：基址可达性那一列 —— 三种情形都必须有判词，**不许留空、不许写"未知"**"
+  # 跑在假 adb 上（scripts/mb_stub_adb.sh），真机一次都不被访问；三种模式：通 / 服务端不通 / 设备上没 http 工具。
+  local d5="$MBV_ROOT/tmp/mbv-selftest-stub" out5="" line5=""
+  mkdir -p "$d5"
+  printf 'VN=0000000·agent\nVC=1\nLUT=2026-11-01 00:00:00\n' > "$d5/state"
+  printf '' > "$d5/log"
+  local -a d5cases=("ok:0:通" "fail:0:服务端不可达（设备侧实测）" "ok:1:未测")
+  local c5 want5 probe5 tools5
+  for c5 in "${d5cases[@]}"; do
+    probe5="${c5%%:*}"; c5="${c5#*:}"; tools5="${c5%%:*}"; want5="${c5#*:}"
+    out5="$(env STUB_LOG="$d5/log" STUB_STATE="$d5/state" STUB_PROBE="$probe5" STUB_NOTOOLS="$tools5" \
+             MB_ADB="$MBV_SELF_DIR/mb_stub_adb.sh" bash "$MBV_SELF" devices STUB-GATE 2>&1)"
+    line5="$(printf '%s\n' "$out5" | grep '基址可达性' | head -1)"
+    if [ -z "$line5" ]; then mbv_red "（probe=$probe5 notools=$tools5）模式下**基址可达性那一格根本没打** —— 留空就是\"没查过被读成查了没有\"（K90 那一课）"; rc=1; continue; fi
+    if ! printf '%s' "$line5" | grep -qF -- "$want5"; then
+      mbv_red "（probe=$probe5 notools=$tools5）的判词不对（该出现「$want5」）：$line5"; rc=1; continue
+    fi
+    if printf '%s' "$line5" | grep -qE '未知|待定|\?\?'; then
+      mbv_red "基址可达性用了「未知/待定」糊过去 —— 契约禁止：$line5"; rc=1; continue
+    fi
+    mbv_ok "probe=$probe5 notools=$tools5 判词如实：$(printf '%s' "$line5" | sed 's/^ *//' | cut -c1-58)…"
+  done
+  # 探测必须真的从设备侧发：stub 的调用日志里要看得见 curl
+  if grep -q 'curl -sS' "$d5/log"; then
+    mbv_ok "探测从设备侧发（假 adb 的调用日志里有 \`curl -sS …\`），不是本机 curl 顶格"
+  else
+    mbv_red "假 adb 没收到过设备侧 curl —— 那一列是拿本机 curl 填的（今天犯过的错）"; rc=1
+  fi
+
   printf '\n'
-  if [ "$rc" = 0 ]; then mbv_ok "mb_versions.sh --self-test 全绿（真台账答得出 + fixture 逐字 + 挖掉就红 + where 反例 + 只读自审）"
+  if [ "$rc" = 0 ]; then mbv_ok "mb_versions.sh --self-test 全绿（真台账答得出 + fixture 逐字 + 挖掉就红 + where 反例 + 只读自审 + 基址可达性三判词）"
   else mbv_red "mb_versions.sh --self-test 有红项（上面是原文）"; fi
   return $rc
 }

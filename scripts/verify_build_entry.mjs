@@ -205,6 +205,54 @@ function main() {
     note(`权威产物身份「${vn}」带 -dirty（脏树构建），【申报】这一档本轮不适用`);
   }
 
+  // ── D：装包前的**只读连通性探测**（2026-12-02 老板在验收机上看到红横幅，我们在开发机上 curl 到 200 就当没事）──
+  //   三条判据：① 探测必须站在**设备上**发（stub 日志里要看得见 curl；实现里出现本机 curl ⇒ 红）；
+  //   ② 服务端故意不通 ⇒ 红字必须逐字给三样（基址 / 设备侧失败原文 / "这不是装包失败，是这台连不上服务端"），
+  //      而**装包照做**（rc 仍 0）—— 装包与连通是两件事，混成一个就是把两个病当一个治；
+  //   ③ 设备侧没有 http 工具 ⇒ 必须写「未测」并给原因，**不许拿本机 curl 顶这一格**。
+  // （本文件没有 head()：判据段落名只在注释里，输出统一走 pass/red/note 的小结）
+  {
+    const idText = fs.readFileSync(IDENTITY_SH, 'utf8');
+    const bad = [];
+    idText.split('\n').forEach((ln, i) => {
+      if (/^\s*#/.test(ln)) return;                       // 注释里提 curl 不算
+      if (!/\bcurl\s+-[A-Za-z]/.test(ln)) return;             // 只盯**真调用**（curl 带 flag）；`grep -q 'curl'`、提示语里提一句 curl 都不算
+      if (!/\$adb_bin|\$ADB_BIN/.test(ln) || !/\bshell\b/.test(ln)) bad.push(`      ${i + 1}: ${ln.trim().slice(0, 88)}`);
+    });
+    if (bad.length) red(`探测实现里有**不挂在 adb shell 上**的 curl（拿本机 curl 冒充设备侧 = 今天犯过的错）：\n${bad.join('\n')}`);
+    else pass('探测全程挂在 `adb -s <目标> shell` 上，实现里没有一条本机 curl');
+
+    const dD = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-entry-probe-'));
+    const sD1 = makeStub(dD);
+    const rD1 = runEntry(dD, { stub: sD1.stub, extraEnv: envBfinal });
+    const callsD1 = fs.existsSync(sD1.log) ? fs.readFileSync(sD1.log, 'utf8') : '';
+    if (!/curl -sS/.test(callsD1)) red('stub adb **没收到过设备侧 curl** —— 探测又回到本机打了（本机通不代表设备通）');
+    else pass('探测确实从设备侧发（stub 日志里看得见 `curl -sS …`）');
+    if (!/设备侧实测 http_code=2/.test(rD1.out)) red('服务端明明通（stub 回 200），入口却没打出设备侧的 http_code=2xx —— 探测这一格白跑（现场看不见判据走了哪条）');
+    else pass('通的时候如实打「设备侧实测 http_code=2xx」（不制造假红）');
+
+    const sD2 = makeStub(dD);
+    const rD2 = runEntry(dD, { stub: sD2.stub, extraEnv: { ...envBfinal, STUB_PROBE: 'fail' } });
+    if (rD2.rc !== 0) red(`服务端故意不通，入口却 rc=${rD2.rc} —— 连通性把装包绑死了（契约：不可达只打红字，**不阻断装包**）`);
+    else pass('服务端不通时装包照做（rc=0）—— 装包与连通没有混成一件事');
+    const needD = [['探测到的基址', /探测到的基址/], ['设备侧的失败原文', /设备侧的失败原文/], ['"这不是装包失败，是这台连不上服务端"', /这不是装包失败，是这台连不上服务端/]];
+    const missD = needD.filter(([, re]) => !re.test(rD2.out)).map(([n]) => n);
+    if (missD.length) red(`不通时的红字缺件（老板要的三样，缺：${missD.join('、')}）—— 让人装完包才发现连不通，正是要治的病：\n${rD2.out.split('\n').slice(-14).join('\n')}`);
+    else pass('不通时红字三样齐：基址 + 设备侧失败原文 + 「这不是装包失败，是这台连不上服务端」');
+    if (!/装成功（合取式全绿）/.test(rD2.out)) red('不通那一跑里五件套回读没走完（红字不该顺带把装包判据跳掉）');
+    else pass('连通性不通的那一轮，五件套回读仍然走完（两件判据互不遮蔽）');
+
+    const sD3 = makeStub(dD);
+    const rD3 = runEntry(dD, { stub: sD3.stub, extraEnv: { ...envBfinal, STUB_NOTOOLS: '1' } });
+    if (!/没测|未测/.test(rD3.out) || /设备侧实测 http_code=2/.test(rD3.out)) red('设备侧没有 http 工具，入口却没写「没测/未测」（甚至拿 200 冒充测过了）—— 本机 curl 顶格就是这种形状');
+    else pass('设备侧没有 curl/nc ⇒ 明写「没测」并给原因，没有冒充成"通"');
+
+    const sD4 = makeStub(dD);
+    const rD4 = runEntry(dD, { stub: sD4.stub, extraEnv: { ...envBfinal, STUB_PREFS: 'http://100.81.83.59:7910' } });
+    if (!/7910/.test(rD4.out) || !/服务器设置|shared_prefs/.test(rD4.out)) red('设备上「服务器设置」存过基址（7910），探测却仍打打包默认 —— 探测没跟着设备真正要连的那个走，等于没测');
+    else pass('探测跟着设备上真正要连的基址走（shared_prefs 里存过就打那颗，不拿打包默认糊）');
+  }
+
   if (SELFTEST) {
     // ── 变异自证：判据必须"装反时红" ────────────────────────────────────────
     const dirM = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-entry-mut-'));
@@ -216,6 +264,21 @@ function main() {
       if (mv.length === 0) red('变异 1 没咬：把装包摘掉之后静态判据还是绿的 ⇒ 这一条是装饰');
       else pass(`变异 1 咬住了：摘掉构建腿的 verify_install ⇒ 静态判据报 ${mv.length} 条红（「给了 --install 却不装」）`);
     }
+    // 变异 3：把入口里"装包前只读探测"整段摘掉（今天的病：装完包才发现那台连不上服务端）
+    // ⇒ 判据 D 的"不通时红字三样"必须跟着消失。消失不了 = 那三样是别处顺手打的，D 抓不到"探测没做"。
+    const mutNoProbe = entryText.replace(/# ── 装包前只读探测[\s\S]*?\n  fi\n\n/, '  # （变异：装包前探测被整段摘掉）\n');
+    if (mutNoProbe === entryText) red('变异 3 没生效（入口里那段探测的形状变了，正则抓不住 ⇒ D 的覆盖面要跟着改）');
+    else {
+      const mp3 = path.join(ROOT, 'scripts', '.mb-mutation-agent_build-probe.sh');
+      fs.writeFileSync(mp3, '#!/usr/bin/env bash\n# ⚠ scripts/verify_build_entry.mjs 生成的**变异副本**（摘掉装包前探测用来自证判据会咬），不是入口，别执行它。\n' + mutNoProbe.replace(/^#!\/usr\/bin\/ env bash\n/, ''), { mode: 0o755 });
+      const rm3 = runEntry(dirM, { stub: makeStub(dirM).stub, extraEnv: { ...envBfinal, STUB_PROBE: 'fail' }, entry: mp3 });
+      const gone = [/探测到的基址/, /设备侧的失败原文/, /这不是装包失败，是这台连不上服务端/].filter((re) => !re.test(rm3.out)).length;
+      if (rm3.rc === 0 && gone === 3) pass('变异 3 咬住了：探测整段摘掉 ⇒ 红字三样全消失（D 真能抓到"装包前没探测"，不是装饰）');
+      else if (rm3.rc !== 0 && gone < 3) note(`变异 3 部分生效：rc=${rm3.rc} 且三样还剩 ${3 - gone} 样 —— 有一样是别处打的，登记（不判红，但覆盖面比预期弱）`);
+      else red(`变异 3 没咬：探测整段被摘掉，红字三样却还剩 ${3 - gone} 样（rc=${rm3.rc}）—— D 的那三条断言抓不住"探测没做"`);
+      try { fs.rmSync(mp3, { force: true }); } catch { note('变异 3 的副本没收回（不影响判据，下次跑会覆盖）'); }
+    }
+
     // 变异 2：把 V4 豁免钉死（回到"脏的是脚本也拦包体"）⇒ 干净包被拒 + 强过就得到说谎的申报
     const mutNoExempt = entryText.replace(/\bmb_v4_artifact_is_clean\b/g, 'mb_v4_artifact_is_clean_MUTATED_UNLIKELY');
     if (mutNoExempt === entryText) red('变异 2 没生效（入口里不再调 mb_v4_artifact_is_clean？那"钉在包体上"这条就没接上）');
