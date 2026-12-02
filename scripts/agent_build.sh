@@ -656,6 +656,31 @@ verify_install() {  # <target> <期望versionName> <期望versionCode>
 # ─────────────────────────────────────────────────────────────────────────────
 # 模式二/三：sweep（只移不建）与 build（唯一正路）
 # ─────────────────────────────────────────────────────────────────────────────
+# ── V4 的"脏的是谁"分辨（**两个装包入口共用这一份**，别抄两份 —— 今天一个身份形状抄三份就漏过一回）──
+# 返回 0 = **要装的这颗包本身不脏**（三条机器查全等），V4 不该拦它；返回 1 = 照旧交给 mb_assert_install_allowed。
+#   ① 权威产物的身份**不带 -dirty**，且逐字等于"当前 HEAD 该有的干净身份" `<gitShort>·<lineId>`（HEAD 一动就作废）；
+#   ② 它的 sidecar.buildInputFingerprint 与本轮现算的指纹**逐字相等** ⇒ 工作区脏掉的那些文件一个都没进包；
+#   ③ 任一不成立（改了 lib/assets/android、pubspec、analysis_options、dart-defines、能力清单）⇒ 不豁免。
+# 这是**收窄**不是松口：它不开"我知道是脏包还要装"那种逃生口（MB_ALLOW_DIRTY 原样留着，那条照样打【申报】），
+# 它只是把"脏的是脚本/文档"与"脏的是包体"分开 —— 分不开就会去拒装一颗与 HEAD 逐字相同的干净包，
+# 而人为了装机去用 MB_ALLOW_DIRTY=1，就得到一条**假的申报**（屏幕上明明不带 -dirty，日志却说装的是脏包）。
+v4_artifact_is_clean_under_dirty_tree() {  # <期望的干净身份> <本轮构建输入指纹> → 0=豁免
+  local want="$1" fp="$2" sc_vn sc_fp
+  [ -n "$want" ] && [ -n "$fp" ] || return 1
+  [ -f "$APK" ] || return 1
+  sc_vn="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName 2>/dev/null || true)"
+  sc_fp="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" buildInputFingerprint 2>/dev/null || true)"
+  [ "$sc_vn" = "$want" ] || return 1
+  [ "$sc_fp" = "$fp" ] || return 1
+  return 0
+}
+v4_log_clean_exempt() {  # <未提交改动数> <身份> <指纹>
+  log "· V4 说明（不是逃生口，也**不打【申报】**）：工作区有 $1 个未提交改动，但**没有一个进这颗包** ——"
+  log "    要装的权威产物身份 $2（干净，且就是当前 HEAD 该有的那颗），它的 buildInputFingerprint 与本轮现算逐字相等（${3:0:16}…）"
+  log "    ⇒ 脏的是构建输入之外的文件（脚本/文档）。真把 src/app/{lib,assets,android} / pubspec / 能力清单改脏，"
+  log "      上面那两条就当场对不上，V4 立刻恢复拒装。"
+}
+
 if [ "$MODE" = check ]; then
   run_check "$CHECK_APK"; exit $?
 fi
@@ -668,8 +693,14 @@ if [ "$MODE" = verify ]; then
   # 实况优先：aapt 的 versionName 是烤进包体的那串，sidecar 只是它的影子。
   V_SC_VN="$(mb_sidecar_get "$(mb_sidecar_path "$APK")" versionName 2>/dev/null || true)"
   V_TREE_DIRTY="$(mb_git_dirty_count "$ROOT")" || V_TREE_DIRTY=""
-  mb_assert_install_allowed "${MB_OWN_VERSION_NAME:-$V_SC_VN}" "${V_TREE_DIRTY:-1}" \
-    || die "V4 拦下了：这一颗是脏包（身份带 -dirty 或工作区未提交），默认不许上设备 —— 确实要装就显式 MB_ALLOW_DIRTY=1，并在交活汇报里申报" 2
+  V_GIT_SHORT="$(mb_git_short "$ROOT" 2>/dev/null || true)"
+  V_FP_NOW="$(mb_build_input_fingerprint_hex 2>/dev/null || true)"
+  if [ "${V_TREE_DIRTY:-1}" != "0" ] && v4_artifact_is_clean_under_dirty_tree "${V_GIT_SHORT}·${LINE_ID}" "${V_FP_NOW:-}"; then
+    v4_log_clean_exempt "${V_TREE_DIRTY}" "${V_GIT_SHORT}·${LINE_ID}" "${V_FP_NOW}"
+  else
+    mb_assert_install_allowed "${MB_OWN_VERSION_NAME:-$V_SC_VN}" "${V_TREE_DIRTY:-1}" \
+      || die "V4 拦下了：这一颗是脏包（身份带 -dirty 或工作区未提交），默认不许上设备 —— 确实要装就显式 MB_ALLOW_DIRTY=1，并在交活汇报里申报" 2
+  fi
   [ "${MB_DIRTY_DECLARED:-0}" = "1" ] && log "· 【申报】本轮走的是 V4 逃生口 MB_ALLOW_DIRTY=1：装的是脏包，屏幕上那一格会照实念 -dirty（不许抹掉）"
   # 装之前**再核一次** sha256：今天下午就是"校验通过 → 另一条线在两次拷贝之间重编 → 把我们骗去装了别人的包"
   run_check "$APK" || die "临装前复验不过：权威产物在校验之后被动过，这轮不装" 1
@@ -717,8 +748,19 @@ log "    gitHead=${GIT_HEAD:-unknown}｜未提交改动 ${GIT_DIRTY:-未知} 个
 
 # ── V4：dirty 就是脏 —— 默认拒绝 --install（要 MB_ALLOW_DIRTY=1 并申报）───────────────
 if [ -n "$INSTALL_TARGET" ]; then
-  mb_assert_install_allowed "$MB_VERSION_NAME" "${GIT_DIRTY:-1}" \
-    || die "V4 拦下了：这一轮是脏包，默认不许往设备上装（正路是把改动收进 HEAD；确实要装就 MB_ALLOW_DIRTY=1 并在汇报里申报）" 2
+  # 但要分清"脏的是谁"。2026-12-02 实测：包是 22:1x 从**干净树**编出来的（身份 `4f350d2·agent`、不带 -dirty），
+  # 我随后只改了 `scripts/agent_build.sh` 一个脚本文件，树变脏 ⇒ V4 把**这颗没变过的包**也拦在机外，
+  # 而它拦的理由（"这轮是脏包"）对这颗包并不成立 —— 拿 MB_ALLOW_DIRTY=1 硬过又会打出一条假的【申报】。
+  # 于是把判据钉在**要装的那颗包**上，三条机器查全等才放行（这是收窄，不是松口）：
+  #   ① 权威产物的身份**不带 -dirty**，且逐字等于"当前 HEAD 该有的干净身份" `<gitShort>·<lineId>`（HEAD 一动就作废）；
+  #   ② 它的 sidecar.buildInputFingerprint 与本轮现算的 FP_NOW **逐字相等** ⇒ 脏掉的那些文件一个都没进包；
+  #   ③ 上面任何一条不成立（改了 lib/assets/android、pubspec、analysis_options、dart-defines、能力清单）⇒ 照旧 V4 拒装。
+  if [ "${GIT_DIRTY:-1}" != "0" ] && v4_artifact_is_clean_under_dirty_tree "${GIT_SHORT}·${LINE_ID}" "${FP_NOW:-}"; then
+    v4_log_clean_exempt "${GIT_DIRTY}" "${GIT_SHORT}·${LINE_ID}" "${FP_NOW}"
+  else
+    mb_assert_install_allowed "$MB_VERSION_NAME" "${GIT_DIRTY:-1}" \
+      || die "V4 拦下了：这一轮是脏包，默认不许往设备上装（正路是把改动收进 HEAD；确实要装就 MB_ALLOW_DIRTY=1 并在汇报里申报）" 2
+  fi
 else
   [ "$GIT_DIRTY_FLAG" = 1 ] && log "· 本轮工作区是脏的（${GIT_DIRTY} 个改动）⇒ 身份带 -dirty。没带 --install，所以只是构建；真要装那一步会被 V4 拦。"
 fi
@@ -987,8 +1029,19 @@ log ""
 log "  下游装包前自证核验（**别看文件名，只认权威那颗 + sidecar 六项：sha256/versionName/package/mtime/gitHead/capability**）："
 log "    bash scripts/agent_build.sh --check                      # 默认就是权威那颗"
 log "    bash scripts/mb_apk_identity.sh verify '$APK' '$EXPECTED_PACKAGE' '$LEDGER' '$SHARED_LEDGER'"
-log "  装（**回读五件套**，adb 的 Success 不算数：身份/号/lastUpdateTime/设备侧字节逐字/前台用户可用性）："
-log "    bash scripts/agent_build.sh --verify --install <adb目标>   # 或直接：adb -s <目标> install -r '$APK' 然后回读 dumpsys"
-log ""
-reinstall_guide
+if [ -n "$INSTALL_TARGET" ]; then
+  # **构建路径也必须真的去装**。2026-12-02 实测踩过：`--install <目标>` 在复用分支里会装，但**全新构建那条路
+  # 只打印"怎么装"的指南就 rc=0 结束**（--help 第 64 行明明写着"构建后装到该设备"）—— 于是我以为 K90 装上了，
+  # 设备上躺着的还是 15 分钟前那颗脏包。静默不装比报错危险得多：看日志的人以为成了，验收机拿的是旧包。
+  log ""
+  log "· 本轮带了 --install ⇒ 构建完成后装到 $INSTALL_TARGET；装之前**再核一次** sha256"
+  log "  （防「校验通过 → 两次拷贝之间被重编 → 装了别人的」那一次事故）："
+  run_check "$APK" || die "临装前复验不过：权威产物在校验之后被动过，这轮不装" 1
+  verify_install "$INSTALL_TARGET" "$MB_VERSION_NAME" "$MB_VERSION_CODE" || exit 1
+else
+  log "  装（**回读五件套**，adb 的 Success 不算数：身份/号/lastUpdateTime/设备侧字节逐字/前台用户可用性）："
+  log "    bash scripts/agent_build.sh --verify --install <adb目标>   # 或直接：adb -s <目标> install -r '$APK' 然后回读 dumpsys"
+  log ""
+  reinstall_guide
+fi
 log "· 屏幕对账：「我的」页最底部那行应显示 $MB_BUILD_ID $EXPECTED_PACKAGE，长按可复制"
